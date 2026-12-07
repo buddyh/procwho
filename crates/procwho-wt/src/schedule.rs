@@ -191,6 +191,21 @@ pub fn parse_plist(bytes: &[u8], file: &Path, home: &Path) -> Option<Job> {
     })
 }
 
+/// The `*.plist` paths among directory entries, and how many entries could not be read.
+/// A skipped entry could be a job, so the caller must treat any error as an incomplete scan.
+fn plist_files(entries: impl Iterator<Item = std::io::Result<PathBuf>>) -> (Vec<PathBuf>, usize) {
+    let mut files = Vec::new();
+    let mut errors = 0;
+    for entry in entries {
+        match entry {
+            Ok(p) if p.extension().is_some_and(|x| x == "plist") => files.push(p),
+            Ok(_) => {}
+            Err(_) => errors += 1,
+        }
+    }
+    (files, errors)
+}
+
 /// Read every `*.plist` in `dirs`. Missing directories are skipped (the system ones may be
 /// absent); a directory that exists but cannot be read, and unparsable plists, are named in
 /// the returned note, which makes the scheduled check unknown.
@@ -208,11 +223,14 @@ pub fn read_launchd(dirs: &[PathBuf], home: &Path) -> (Vec<Job>, Option<String>)
                 continue;
             }
         };
-        let mut files: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "plist"))
-            .collect();
+        let (mut files, errors) = plist_files(rd.map(|e| e.map(|e| e.path())));
+        if errors > 0 {
+            unreadable.push(format!(
+                "{} ({errors} entr{} unreadable)",
+                crate::tilde(&dir.display().to_string()),
+                if errors == 1 { "y" } else { "ies" }
+            ));
+        }
         files.sort();
         for f in files {
             let mut buf = Vec::new();
@@ -385,6 +403,22 @@ mod tests {
         assert!(j.references(&[Path::new("/opt/wt/tool")]));
         assert!(j.describe().ends_with(", plist sets Disabled"));
         assert!(parse_plist(b"not a plist", Path::new("/L/a.plist"), Path::new(HOME)).is_none());
+    }
+
+    #[test]
+    fn plist_files_counts_entry_errors() {
+        let entries = vec![
+            Ok(PathBuf::from("/L/a.plist")),
+            Ok(PathBuf::from("/L/notes.txt")),
+            Err(std::io::Error::other("entry failed")),
+            Ok(PathBuf::from("/L/b.plist")),
+        ];
+        let (files, errors) = plist_files(entries.into_iter());
+        assert_eq!(
+            files,
+            vec![PathBuf::from("/L/a.plist"), PathBuf::from("/L/b.plist")]
+        );
+        assert_eq!(errors, 1);
     }
 
     #[test]
