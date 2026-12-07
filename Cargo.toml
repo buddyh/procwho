@@ -3,16 +3,16 @@ resolver = "2"
 members = ["crates/procwho-proc", "crates/procwho-wt", "crates/procwho-cli", "crates/procwho-mcp"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/buddyh/procwho"
 rust-version = "1.88"
 
 [workspace.dependencies]
-procwho-proc = { path = "crates/procwho-proc", version = "0.1.0" }
-procwho-wt = { path = "crates/procwho-wt", version = "0.1.0" }
-procwho-mcp = { path = "crates/procwho-mcp", version = "0.1.0" }
+procwho-proc = { path = "crates/procwho-proc", version = "0.2.0" }
+procwho-wt = { path = "crates/procwho-wt", version = "0.2.0" }
+procwho-mcp = { path = "crates/procwho-mcp", version = "0.2.0" }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

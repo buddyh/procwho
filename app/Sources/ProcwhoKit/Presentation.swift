@@ -79,7 +79,7 @@ public enum Presentation {
 
     /// Keep unknown sizes out of disk proportions, while preserving their count for the unmeasured caption.
     public static func composition(_ doc: WorktreesDoc) -> [CompositionSegment] {
-        let order = ["merged-idle", "in-use", "has-work", "stale", "active", "missing", "unknown"]
+        let order = ["ready", "review", "in-use", "scheduled", "has-work", "default-branch", "stale", "active", "missing", "unknown"]
         return doc.totals.map { total in
             CompositionSegment(id: total.verdict, title: Glossary.verdictTitle(total.verdict),
                                bytes: total.sizeBytes ?? 0, count: total.count ?? 0,

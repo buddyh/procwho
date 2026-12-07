@@ -4,6 +4,7 @@ mod output;
 mod protection;
 mod protocol;
 mod tools;
+pub mod worktree_inputs;
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;

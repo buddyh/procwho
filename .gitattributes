@@ -1,0 +1,2 @@
+# Working notes kept for development; never part of a source export (git archive).
+.ledger/ export-ignore

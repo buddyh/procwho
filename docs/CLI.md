@@ -17,6 +17,7 @@ procwho findings [--json]                # possible leftovers / runaways, with r
 procwho unknown [-n N] [--json]          # weak or missing ownership evidence
 procwho sample                           # store one observation
 procwho watch [--interval S] [--count N] # sample in the foreground
+procwho watch --install | --uninstall    # LaunchAgent that samples every 60 s
 procwho history <name> [--hours H] [-n N]
 procwho export [--out FILE] [--per N]    # redacted JSON inventory
 procwho config [--example]               # resolved settings and value sources
@@ -25,7 +26,14 @@ procwho <command> --help
 procwho --version
 ```
 
-`procwho worktrees` (alias `wt`): see [Worktrees](WORKTREES.md).
+`procwho worktrees` (alias `wt`): see [Worktrees](WORKTREES.md). It is off unless
+`~/.config/procwho/config.json` sets `"worktrees_enabled": true`; while off it exits 2,
+names that key and runs no git. `--forget-known` still works.
+
+`watch --install` writes `~/Library/LaunchAgents/dev.procwho.sample.plist` and loads it
+with `launchctl bootstrap`; `watch --uninstall` unloads it and removes that plist. Both
+refuse to touch a plist that procwho did not write. See
+[process history](WORKTREES.md#readiness-checks).
 
 ## Units
 

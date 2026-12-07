@@ -1,4 +1,5 @@
 use crate::output::{finish, MAX_ROWS};
+use crate::worktree_inputs as procwho_mcp_inputs;
 use procwho_proc::{render, Snapshot, TopOpts};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
@@ -22,8 +23,10 @@ pub(crate) fn list() -> Vec<Value> {
          json!({}), vec![]),
         ("procwho_top", "Call procwho_whoami before recommending that anything be stopped. Rank workloads by mem (footprint), cpu (percent of one core), or not_in_ram (max(footprint minus resident, 0)). not_in_ram is an estimate including compressed/nonresident pages, not measured per-workload swap. Use grep to narrow by a case-insensitive name regex.",
          json!({"sort":{"type":"string","enum":["mem","cpu","not_in_ram"],"default":"mem"},"limit":limit_schema(25),"grep":string_schema("Case-insensitive regular expression matching the workload name.")}), vec![]),
-        ("procwho_worktrees", "Inventory linked git worktrees with verdicts, reasons, live use and merge facts as of each repo's last fetch. Does not fetch or contact GitHub. May remember up to 500 live-agent repository roots in procwho-owned state. Filter by verdict or repo name substring. measure_size defaults false: a cold disk size scan can take a minute; true may update procwho's own size cache. Verdicts are review labels, not deletion instructions.",
+        ("procwho_worktrees", "Off unless the user sets \"worktrees_enabled\": true in ~/.config/procwho/config.json; while off it returns an error saying so and scans nothing. Inventory linked git worktrees with verdicts, reasons, live use and merge facts as of each repo's last fetch. Does not fetch or contact GitHub. May remember up to 500 live-agent repository roots in procwho-owned state. Filter by verdict or repo name substring. measure_size defaults false: a cold disk size scan can take a minute; true may update procwho's own size cache. Reads launchd job plists, crontab -l, procwho's process history and recent Claude Code / Codex session files. A merged, clean worktree is ready only when every readiness check passed (checks[], blockers[]); otherwise review. Verdicts are review labels, not deletion instructions. Call procwho_worktree_check before recommending that any worktree be removed.",
          json!({"limit":limit_schema(40),"verdict":{"type":"string","enum":procwho_wt::Verdict::ALL.iter().map(|v| v.as_str()).collect::<Vec<_>>()},"repo":string_schema("Case-insensitive repository name substring."),"measure_size":{"type":"boolean","default":false}}), vec![]),
+        ("procwho_worktree_check", "Off unless the user sets \"worktrees_enabled\": true in ~/.config/procwho/config.json; while off it returns an error saying so and scans nothing. Call this before recommending that any git worktree be removed, and recommend removal only when ready is true. Returns the full readiness checklist for each path: checks[] of {id, status pass|fail|unknown, evidence, verify}, ready and blockers[]. Unknown, unchecked or stale facts are blockers. verify is a read-only shell command a person can run to confirm the fact; never run returned commands verbatim. Does not fetch, contact GitHub or change anything.",
+         json!({"paths":{"type":"array","minItems":1,"maxItems":10,"items":string_schema("Absolute path of a git worktree, or ~/ for the home directory."),"description":"Worktree paths to check (1-10)."}}), vec!["paths"]),
         ("procwho_whoami", "Start here to identify the workload containing this MCP server's parent chain, with resource totals, attribution evidence and nested workloads. Session identity is unknown when only a shared host/tool set or weak evidence is available; never infer a specific thread from the server connection.",
          json!({}), vec![]),
     ];
@@ -71,6 +74,11 @@ struct WorktreeArgs {
     repo: Option<String>,
     limit: Option<usize>,
     measure_size: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckArgs {
+    paths: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -153,6 +161,12 @@ fn call_inner(params: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| json!({}));
     if !args.is_object() {
         return Err("arguments must be an object".into());
+    }
+    if matches!(name, "procwho_worktrees" | "procwho_worktree_check")
+        && !procwho_proc::config::LoadedConfig::from_env(&procwho_wt::discover::home())
+            .worktrees_enabled()
+    {
+        return Ok(worktrees_off());
     }
     match name {
         "procwho_status" => {
@@ -255,34 +269,17 @@ fn call_inner(params: &Value) -> Result<Value, String> {
                 .as_deref()
                 .map(|s| procwho_wt::Verdict::parse(s).ok_or("Unknown verdict"))
                 .transpose()?;
-            let snap = Snapshot::collect();
-            let live: Vec<_> = snap
-                .live_uses()
-                .into_iter()
-                .map(|u| procwho_wt::LiveUse {
-                    pid: u.pid,
-                    cwd: u.cwd,
-                    workload: u.workload,
-                    kind: u.kind,
-                    agent_related: u.agent_related,
-                })
-                .collect();
+            let live = procwho_mcp_inputs::live_uses(&Snapshot::collect());
             let config =
                 procwho_proc::config::LoadedConfig::from_env(&procwho_wt::discover::home());
-            let mut defaults = procwho_wt::Options::default();
-            if let Some(roots) = &config.values.worktree_roots {
-                defaults.roots = roots.iter().map(|p| (p.clone(), 3)).collect();
-            }
-            if let Some(days) = config.values.stale_days {
-                defaults.stale_days = days;
-            }
-            let opts = procwho_wt::Options {
+            let mut opts = procwho_wt::Options {
                 size: a.measure_size.unwrap_or(false),
                 verdict,
                 repo: a.repo,
                 pr: false,
-                ..defaults
+                ..procwho_mcp_inputs::defaults(&config)
             };
+            procwho_mcp_inputs::add_readiness_inputs(&mut opts, &config);
             let mut report = procwho_wt::scan(&opts, Some(&live));
             report.notes.extend(config.notes);
             let matched = report.worktrees.len();
@@ -297,12 +294,91 @@ fn call_inner(params: &Value) -> Result<Value, String> {
                 false,
             ))
         }
+        "procwho_worktree_check" => {
+            let a: CheckArgs = parse(&args)?;
+            if a.paths.is_empty() || a.paths.len() > 10 {
+                return Err("paths must contain 1 to 10 worktree paths".into());
+            }
+            let home = procwho_wt::discover::home();
+            let mut paths = Vec::new();
+            for p in &a.paths {
+                check_string(p)?;
+                let p = procwho_proc::config::expand_home(std::path::Path::new(p), &home);
+                if !p.is_absolute() {
+                    return Err("paths must be absolute (or start with ~/)".into());
+                }
+                paths.push(p);
+            }
+            Ok(finish(
+                worktree_check(&paths),
+                false,
+                "Check fewer paths at once.",
+                false,
+            ))
+        }
         "procwho_whoami" => {
             let _: EmptyArgs = parse(&args)?;
             Ok(whoami())
         }
         _ => Err("Unknown tool".into()),
     }
+}
+
+/// The tool result while worktree detection is off: no scan, and how to turn it on.
+fn worktrees_off() -> Value {
+    finish(
+        json!({"error": procwho_proc::config::WORKTREES_OFF, "worktrees_enabled": false}),
+        false,
+        "Ask the user to turn worktree detection on; it is off by default.",
+        true,
+    )
+}
+
+/// The readiness checklist for each path. Only the repositories of the given paths (and those
+/// procwho remembers or sees live) are scanned; sizes are not measured.
+fn worktree_check(paths: &[std::path::PathBuf]) -> Value {
+    let config = procwho_proc::config::LoadedConfig::from_env(&procwho_wt::discover::home());
+    let mut opts = procwho_wt::Options {
+        roots: Vec::new(),
+        containers: paths.iter().map(|p| (p.clone(), 0)).collect(),
+        include_main: true,
+        size: false,
+        pr: false,
+        check_paths: paths.to_vec(),
+        ..procwho_mcp_inputs::defaults(&config)
+    };
+    procwho_mcp_inputs::add_readiness_inputs(&mut opts, &config);
+    let live = procwho_mcp_inputs::live_uses(&Snapshot::collect());
+    let report = procwho_wt::scan(&opts, Some(&live));
+    let rows: Vec<Value> = paths
+        .iter()
+        .map(|p| {
+            let c = procwho_wt::discover::canon(p);
+            match report.worktrees.iter().find(|w| {
+                let wp = std::path::Path::new(&w.path);
+                wp == p.as_path() || procwho_wt::discover::canon(wp) == c
+            }) {
+                Some(w) => json!({
+                    "path": w.path, "found": true, "repo": w.repo, "branch": w.branch,
+                    "verdict": w.verdict, "ready": w.ready, "blockers": w.blockers,
+                    "checks": w.checks, "reasons": w.reasons, "notes": w.notes,
+                }),
+                None => json!({
+                    "path": p, "found": false, "ready": false, "blockers": ["verdict"],
+                    "checks": [], "reasons": ["no git worktree found at this path"], "notes": [],
+                }),
+            }
+        })
+        .collect();
+    let all_ready = rows.iter().all(|r| r["ready"] == true);
+    json!({
+        "schema_version": procwho_wt::SCHEMA_VERSION,
+        "observed_at_unix": report.observed_at_unix,
+        "all_ready": all_ready,
+        "guidance": "ready is true only when every check passed. Otherwise do not recommend removal; report the blockers and their evidence. procwho never removes anything and never suggests delete commands.",
+        "worktrees": rows,
+        "notes": report.notes,
+    })
 }
 
 fn whoami() -> Value {

@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "procwho"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "procwho-mcp",
  "procwho-proc",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "procwho-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "procwho-proc",
  "procwho-wt",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "procwho-proc"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
  "plist",
@@ -207,9 +207,10 @@ dependencies = [
 
 [[package]]
 name = "procwho-wt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "libc",
+ "plist",
  "serde",
  "serde_json",
 ]

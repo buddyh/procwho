@@ -3,7 +3,8 @@
 procwho attributes visible macOS processes to named workloads. The Rust workspace separates
 kernel reads, attribution, history and rendering (`procwho-proc`), git inventory (`procwho-wt`),
 and CLI dispatch (the `procwho` package in `crates/procwho-cli`). The app and MCP server consume those read-only interfaces.
-No daemon or background sampling is required.
+No daemon is required. Worktree readiness needs a day of process history, which the menu bar
+app records while it runs, or an opt-in LaunchAgent from `procwho watch --install`.
 
 ## Label rules
 

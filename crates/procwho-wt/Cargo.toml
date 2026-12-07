@@ -13,3 +13,4 @@ categories = ["command-line-utilities", "development-tools"]
 libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+plist = { version = "1", default-features = false }

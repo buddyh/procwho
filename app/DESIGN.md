@@ -188,8 +188,10 @@ explained in the size tooltip. Unknown sizes show an en dash and no share bar.
 The list header is a sentence-case count such as “286 worktrees”.
 
 Rows show repository, branch, a small verdict-coloured dot with plain text,
-applicable idle time, flags, and size. Verdict colours: merged-idle teal, in-use
-blue, has-work orange, stale pink, active indigo, other secondary. Hide idle time
+applicable idle time, flags, and size. Verdict colours: ready teal, review the
+unknown-owner colour, in-use blue, has-work orange, stale pink, active indigo,
+other secondary. The hero shows "N ready" and "M need review"; expanded review
+rows list their blockers with evidence. Hide idle time
 for live processes; recent idle time is “just now”. Expand rows for paths,
 reasons, and measurement age. Keep Finder and Copy path controls on hover.
 Scan status and Rescan remain in the bottom caption row.
@@ -202,7 +204,9 @@ error. Workloads includes sort, family grouping, system visibility, a disclosure
 for default collapsed families, and the nonresident thresholds. Automatic limits
 use installed RAM and remain automatic until edited as Custom.
 
-Worktrees contains folders, stale age, PR checking, and rescan cadence. Its folder
+Worktrees contains folders, stale age, PR checking, rescan cadence, and a History
+section with “Record process history” (on by default) and one caption: a worktree can
+only be marked ready after a day of process history. Its folder
 sheet shows one instruction, folder choices, protected-folder permission notes,
 automatic sources, Add folder, Not now, and Scan.
 

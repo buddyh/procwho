@@ -4,6 +4,9 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The macOS jobs below are billed for this private repo; they run only when started by hand
+  # (Actions > CI > Run workflow). Run the same gates locally before merging.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +18,7 @@ concurrency:
 
 jobs:
   rust:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -35,6 +39,7 @@ jobs:
         run: cargo test --workspace
 
   msrv:
+    if: github.event_name == 'workflow_dispatch'
     runs-on: macos-latest
     timeout-minutes: 20
     steps:
@@ -47,6 +52,7 @@ jobs:
         run: cargo +1.88.0 build --workspace --all-targets --locked
 
   swift:
+    if: github.event_name == 'workflow_dispatch'
     strategy:
       matrix:
         include:

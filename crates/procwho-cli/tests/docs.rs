@@ -40,8 +40,10 @@ fn readme_install_works_with_stock_path_and_fresh_home() {
     let dir = std::env::temp_dir().join(format!("procwho-doc-install-{}", std::process::id()));
     std::fs::create_dir_all(dir.join("home")).unwrap();
     std::fs::copy(env!("CARGO_BIN_EXE_procwho"), dir.join("procwho")).unwrap();
+    let version = env!("CARGO_PKG_VERSION");
+    let archive = format!("procwho-{version}-macos-universal.tar.gz");
     assert!(Command::new("/usr/bin/tar")
-        .args(["-czf", "procwho-0.1.0-macos-universal.tar.gz", "procwho"])
+        .args(["-czf", archive.as_str(), "procwho"])
         .current_dir(&dir)
         .status()
         .unwrap()
@@ -52,6 +54,10 @@ fn readme_install_works_with_stock_path_and_fresh_home() {
         .into_iter()
         .find(|b| b.contains("tar -xzf"))
         .expect("README has a manual download block");
+    assert!(
+        block.contains(&archive),
+        "README manual download block must name {archive}"
+    );
     let out = Command::new("/bin/zsh")
         .env_clear()
         .env("HOME", dir.join("home"))
@@ -65,7 +71,7 @@ fn readme_install_works_with_stock_path_and_fresh_home() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("procwho 0.1.0"));
+    assert!(String::from_utf8_lossy(&out.stdout).contains(&format!("procwho {version}")));
     assert!(dir.join("home/.local/bin/procwho").is_file());
     std::fs::remove_dir_all(dir).unwrap();
 }

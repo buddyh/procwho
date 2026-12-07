@@ -3,7 +3,7 @@
 use super::*;
 use std::process::Command;
 
-fn sh_git(dir: &Path, args: &[&str]) {
+pub(crate) fn sh_git(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .args([
             "-c",
@@ -28,7 +28,7 @@ fn sh_git(dir: &Path, args: &[&str]) {
     );
 }
 
-fn by_path<'a>(r: &'a Report, p: &Path) -> &'a Worktree {
+pub(crate) fn by_path<'a>(r: &'a Report, p: &Path) -> &'a Worktree {
     let p = p.display().to_string();
     r.worktrees
         .iter()
@@ -82,6 +82,35 @@ fn real_git_worktrees() {
             &["worktree", "add", "-q", "-b", b, p.to_str().unwrap()],
         );
     }
+    // trunk: a second checkout of the default branch, main.
+    let trunk = wt.join("trunk");
+    sh_git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-f",
+            trunk.to_str().unwrap(),
+            "main",
+        ],
+    );
+    // based: a feature branch started from origin/main, so git sets it to track origin/main.
+    // Tracking the default ref does not make it the default branch.
+    let based = wt.join("based");
+    sh_git(
+        &main,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--track",
+            "-b",
+            "based",
+            based.to_str().unwrap(),
+            "origin/main",
+        ],
+    );
     // feat: one local commit plus an untracked file.
     std::fs::write(feat.join("b.txt"), "b\n").unwrap();
     sh_git(&feat, &["add", "b.txt"]);
@@ -142,6 +171,13 @@ fn real_git_worktrees() {
     );
 
     assert_eq!(by_path(&r, &gone).verdict, Verdict::Missing);
+    let tr = by_path(&r, &trunk);
+    assert_eq!(tr.verdict, Verdict::DefaultBranch, "{:?}", tr.reasons);
+    assert!(tr.reasons.iter().any(|s| s.contains("kept on purpose")));
+    assert!(render(&r, 20).contains("checkout of default branch origin/main"));
+    let bs = by_path(&r, &based);
+    assert_eq!(bs.upstream.as_deref(), Some("origin/main"));
+    assert_eq!(bs.verdict, Verdict::Review, "{:?}", bs.reasons);
     let o = by_path(&r, &orphan);
     assert_eq!(o.verdict, Verdict::OrphanedDir, "{:?}", o.reasons);
     assert!(
@@ -152,18 +188,32 @@ fn real_git_worktrees() {
     let measured = dn.size_measured_unix;
     assert!(measured.is_some());
 
-    // Second scan: no live users -> done is merged-idle; sizes come from the cache.
+    // Second scan: no live users -> done is a merged candidate (review: no history or session
+    // inputs were given, so those checks are unknown); sizes come from the cache.
     let r2 = scan(&opts, Some(&[]));
     let dn = by_path(&r2, &done);
-    assert_eq!(dn.verdict, Verdict::MergedIdle, "{:?}", dn.reasons);
+    assert_eq!(dn.verdict, Verdict::Review, "{:?}", dn.reasons);
+    assert_eq!(dn.merge_basis, Some(MergeBasis::Ancestor));
+    assert_eq!(by_path(&r2, &feat).merge_basis, None);
+    let json = serde_json::to_value(&r2).unwrap();
+    let row = json["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["path"] == done.display().to_string())
+        .unwrap();
+    assert_eq!(row["merge_basis"], "ancestor");
+    // Never fetched: null, and no fetch age in the row text.
+    assert!(row["fetched_at"].is_null());
     assert!(dn.size_cached);
     assert_eq!(dn.size_measured_unix, measured);
     let text = render(&r2, 10);
-    assert!(
-        text.contains("Removing all merged-idle worktrees could free up to "),
-        "{text}"
-    );
-    assert!(text.contains("APFS clones"));
+    assert!(text.contains("(basis: ancestor)"), "{text}");
+    assert!(!text.contains("; fetched "), "{text}");
+    assert!(text.contains("0 ready (0B), 2 need review."), "{text}");
+    assert!(text.contains("Blockers: "), "{text}");
+    assert!(!text.contains("could free"), "{text}");
+    assert!(dn.blockers.contains(&"last-seen") && dn.blockers.contains(&"agent-session"));
     assert!(
         !text.contains("rm -") && !text.contains("worktree remove"),
         "no deletion commands"
@@ -176,8 +226,10 @@ fn real_git_worktrees() {
         },
         None,
     );
-    assert_eq!(by_path(&r3, &done).verdict, Verdict::Unknown);
+    // Without a process snapshot a merged worktree is review, blocked by in-use.
+    assert_eq!(by_path(&r3, &done).verdict, Verdict::Review);
     assert_eq!(by_path(&r3, &done).in_use, None);
+    assert!(by_path(&r3, &done).blockers.contains(&"in-use"));
     // --all includes the main checkout.
     let r4 = scan(
         &Options {
@@ -361,6 +413,15 @@ fn scan_reports_content_merged() {
     std::fs::create_dir_all(&base).unwrap();
     let base = canon(&base);
     let (main, wt) = squash_fixture(&base);
+    // Last fetch three days ago.
+    let fetch_head = main.join(".git/FETCH_HEAD");
+    std::fs::write(&fetch_head, "").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&fetch_head)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(3 * 86400 + 60))
+        .unwrap();
     let objects = snapshot(&main.join(".git/objects"));
     let heads: Vec<_> = ["squash", "newwork"]
         .iter()
@@ -385,9 +446,27 @@ fn scan_reports_content_merged() {
         (sq.merged, sq.content_merged, sq.unpushed_commits),
         (Some(false), Some(true), Some(2))
     );
-    assert_eq!(sq.verdict, Verdict::MergedIdle, "{:?}", sq.reasons);
+    assert_eq!(sq.verdict, Verdict::Review, "{:?}", sq.reasons);
     assert_eq!(sq.flags, vec!["upstream-gone"]);
-    assert!(render(&r, 10).contains("[upstream-gone]"));
+    assert_eq!(sq.merge_basis, Some(MergeBasis::Content));
+    assert!(sq.fetch_age_secs.unwrap() >= 3 * 86400);
+    let text = render(&r, 10);
+    assert!(text.contains("[upstream-gone]"));
+    assert!(
+        text.contains("merged into origin/main (basis: content, squash/rebase)"),
+        "{text}"
+    );
+    assert!(text.contains("; fetched 3d ago"), "{text}");
+    let json = serde_json::to_value(&r).unwrap();
+    let row = json["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["path"] == wt.join("squash").display().to_string())
+        .unwrap();
+    assert_eq!(row["merge_basis"], "content");
+    assert!(row["fetched_at"].as_i64().is_some());
+    assert!(row["fetch_age_secs"].as_i64().unwrap() >= 3 * 86400);
     let lk = by_path(&r, &wt.join("lockedsq"));
     assert_eq!(
         (lk.content_merged, lk.verdict),
@@ -425,6 +504,156 @@ fn scan_reports_content_merged() {
 }
 
 #[test]
+fn scheduled_jobs_label_idle_worktrees() {
+    let base = std::env::temp_dir().join(format!("procwho-wt-sched-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = canon(&base);
+    let (_main, wt) = squash_fixture(&base);
+    let home = Path::new("/nonexistent-home");
+    let plist = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>Label</key><string>com.example.nightly</string>
+<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string>
+<string>cd {} &amp;&amp; ./nightly.sh</string></array>
+</dict></plist>"#,
+        wt.join("squash").display()
+    );
+    let mut jobs = vec![schedule::parse_plist(
+        plist.as_bytes(),
+        Path::new("/L/com.example.nightly.plist"),
+        home,
+    )
+    .unwrap()];
+    jobs.extend(schedule::parse_crontab(
+        &format!("0 6 * * * {}/logs/run.sh\n", wt.join("lockedsq").display()),
+        home,
+    ));
+    let opts = Options {
+        roots: vec![(base.clone(), 1)],
+        containers: vec![],
+        state_dir: base.join("state"),
+        size: false,
+        jobs: 2,
+        schedules: Schedules::Given(jobs),
+        ..Default::default()
+    };
+    let r = scan(&opts, Some(&[]));
+    // A merged, clean worktree a job uses is review, with the job as a blocker.
+    let sq = by_path(&r, &wt.join("squash"));
+    assert_eq!(sq.verdict, Verdict::Review, "{:?}", sq.reasons);
+    assert!(sq.blockers.contains(&"scheduled"), "{:?}", sq.blockers);
+    assert!(sq
+        .reasons
+        .iter()
+        .any(|s| s.contains("launchd job com.example.nightly")));
+    assert_eq!(sq.scheduled_by[0].label, "com.example.nightly");
+    // Would be merged-locked; a path inside the worktree counts too.
+    let lk = by_path(&r, &wt.join("lockedsq"));
+    assert_eq!(lk.verdict, Verdict::Scheduled, "{:?}", lk.reasons);
+    assert!(lk
+        .reasons
+        .iter()
+        .any(|s| s.contains("crontab line `0 6 * * *")));
+    // Unreferenced worktrees keep their verdicts.
+    assert_eq!(by_path(&r, &wt.join("newwork")).verdict, Verdict::HasWork);
+    let text = render(&r, 10);
+    assert!(text.contains("blocked: "), "{text}");
+    assert!(text.contains("scheduled: cron `0 6 * * *"), "{text}");
+    let json = serde_json::to_value(&r).unwrap();
+    let row = json["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["path"] == wt.join("lockedsq").display().to_string())
+        .unwrap();
+    assert_eq!(row["verdict"], "scheduled");
+    assert_eq!(row["scheduled_by"][0]["source"], "cron");
+
+    // Off: no jobs, and the notes say so.
+    let r = scan(
+        &Options {
+            schedules: Schedules::Off,
+            ..opts
+        },
+        Some(&[]),
+    );
+    assert_eq!(by_path(&r, &wt.join("squash")).verdict, Verdict::Review);
+    assert!(r
+        .notes
+        .iter()
+        .any(|n| n == "scheduled jobs were not checked"));
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
+fn ignored_data_is_a_warning_on_removal_candidates() {
+    let base = std::env::temp_dir().join(format!("procwho-wt-ign-it-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let base = canon(&base);
+    let (main, wt) = squash_fixture(&base);
+    std::fs::write(
+        main.join(".git/info/exclude"),
+        "*.db\nnode_modules/\n.env*\n",
+    )
+    .unwrap();
+    for b in ["squash", "newwork"] {
+        std::fs::write(wt.join(b).join("app.db"), vec![1u8; 64 * 1024]).unwrap();
+        std::fs::write(wt.join(b).join(".env"), "K=v\n").unwrap();
+        std::fs::create_dir_all(wt.join(b).join("node_modules/p")).unwrap();
+        std::fs::write(wt.join(b).join("node_modules/p/i.js"), "x").unwrap();
+    }
+    let opts = Options {
+        roots: vec![(base.clone(), 1)],
+        containers: vec![],
+        state_dir: base.join("state"),
+        size: false,
+        jobs: 2,
+        schedules: Schedules::Off,
+        ..Default::default()
+    };
+    let r = scan(&opts, Some(&[]));
+    let sq = by_path(&r, &wt.join("squash"));
+    // Review, with the ignored data as a blocker.
+    assert_eq!(sq.verdict, Verdict::Review, "{:?}", sq.reasons);
+    assert!(sq.blockers.contains(&"ignored-data"));
+    let ign = sq.ignored_data.as_ref().expect("ignored data found");
+    let paths: Vec<&str> = ign.top.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, vec!["app.db", ".env"]);
+    assert!(ign.bytes >= 64 * 1024);
+    assert!(sq.flags.contains(&"ignored-data"));
+    let text = render(&r, 10);
+    assert!(text.contains("[upstream-gone, ignored-data "), "{text}");
+    assert!(
+        text.contains("of gitignored files git cannot rebuild"),
+        "{text}"
+    );
+    let json = serde_json::to_value(&r).unwrap();
+    let row = json["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["path"] == wt.join("squash").display().to_string())
+        .unwrap();
+    assert_eq!(row["ignored_data"]["top"][0]["path"], "app.db");
+    assert!(row["ignored_data"]["top"][0]["bytes"].as_u64().unwrap() >= 64 * 1024);
+    let total = json["totals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["verdict"] == "review")
+        .unwrap();
+    assert_eq!(total["ignored_data_worktrees"], 1);
+    // Not checked for worktrees whose verdict already says keep.
+    let nw = by_path(&r, &wt.join("newwork"));
+    assert_eq!(nw.verdict, Verdict::HasWork);
+    assert!(nw.ignored_data.is_none());
+    std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[test]
 fn pr_confirmation_with_fake_gh() {
     use std::os::unix::fs::PermissionsExt;
     let base = std::env::temp_dir().join(format!("procwho-wt-pr-{}", std::process::id()));
@@ -439,8 +668,8 @@ fn pr_confirmation_with_fake_gh() {
     );
     let conflict_tip = git_out(&main, &["rev-parse", "conflict"]);
     let json = format!(
-        r#"[{{"number":7,"headRefName":"conflict","headRefOid":"{conflict_tip}","mergedAt":"2026-11-01T00:00:00Z"}},
-            {{"number":8,"headRefName":"newwork","headRefOid":"0000","mergedAt":"2026-11-02T00:00:00Z"}}]"#
+        r#"[{{"number":7,"headRefName":"conflict","headRefOid":"{conflict_tip}","mergedAt":"2026-11-01T00:00:00Z","baseRefName":"main"}},
+            {{"number":8,"headRefName":"newwork","headRefOid":"0000","mergedAt":"2026-11-02T00:00:00Z","baseRefName":"main"}}]"#
     );
     let (data, calls, gh) = (
         base.join("prs.json"),
@@ -477,10 +706,14 @@ fn pr_confirmation_with_fake_gh() {
         Some(pr::PrMerged {
             number: 7,
             merged_at: "2026-11-01T00:00:00Z".into(),
-            head_matches_tip: true
+            head_matches_tip: true,
+            base_ref: "main".into(),
+            into_default: true,
         })
     );
-    assert_eq!(cf.verdict, Verdict::MergedIdle, "{:?}", cf.reasons);
+    assert_eq!(cf.verdict, Verdict::Review, "{:?}", cf.reasons);
+    assert_eq!(cf.merge_basis, Some(MergeBasis::Pr));
+    assert!(render(&r, 10).contains("(basis: pr #"));
     // Same branch name, different tip: recorded, verdict unchanged.
     let nw = by_path(&r, &wt.join("newwork"));
     assert_eq!(
@@ -533,16 +766,22 @@ fn pr_confirmation_with_fake_gh() {
         .find(|w| w["branch"] == "conflict")
         .unwrap();
     assert_eq!(cfj["pr_merged"]["head_matches_tip"], true);
-    assert_eq!(cfj["verdict"], "merged-idle");
+    assert_eq!(cfj["verdict"], "review");
+    // The fake gh lists the same PRs as open: the open-pr check finds #7.
+    let open = cfj["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "open-pr")
+        .unwrap();
+    assert_eq!(open["status"], "fail");
+    assert!(open["evidence"].as_str().unwrap().contains("PR #7"));
     // gh got the repo's own name and nothing else.
-    let expect = "pr list -R example/proj --state merged --limit 200 --json number,headRefName,headRefOid,mergedAt\n";
+    let expect = "pr list -R example/proj --state open --limit 200 --json number,headRefName,headRefOid\npr list -R example/proj --state merged --limit 200 --json number,headRefName,headRefOid,mergedAt,baseRefName\n";
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), expect);
     // Second scan within the TTL uses the cache: no second gh call.
     let r2 = scan(&opts, Some(&[]));
-    assert_eq!(
-        by_path(&r2, &wt.join("conflict")).verdict,
-        Verdict::MergedIdle
-    );
+    assert_eq!(by_path(&r2, &wt.join("conflict")).verdict, Verdict::Review);
     assert_eq!(std::fs::read_to_string(&calls).unwrap(), expect);
     // Without --pr the field is null and a note says so; a missing gh is a note, not a failure.
     let r3 = scan(
@@ -573,6 +812,31 @@ fn pr_confirmation_with_fake_gh() {
             .any(|n| n.contains("optional gh tool not installed")),
         "{:?}",
         r4.repos
+    );
+    // The same PR, but merged into a release branch: says nothing about main.
+    std::fs::write(
+        &data,
+        format!(
+            r#"[{{"number":7,"headRefName":"conflict","headRefOid":"{conflict_tip}","mergedAt":"2026-11-01T00:00:00Z","baseRefName":"release/v1"}}]"#
+        ),
+    )
+    .unwrap();
+    let r5 = scan(
+        &Options {
+            state_dir: base.join("state3"),
+            ..opts.clone()
+        },
+        Some(&[]),
+    );
+    let cf = by_path(&r5, &wt.join("conflict"));
+    assert_ne!(cf.merge_basis, Some(MergeBasis::Pr));
+    assert_eq!(cf.verdict, Verdict::HasWork, "{:?}", cf.reasons);
+    assert!(
+        cf.reasons
+            .iter()
+            .any(|s| s.contains("merged at this tip, but into release/v1, not main")),
+        "{:?}",
+        cf.reasons
     );
     std::fs::remove_dir_all(&base).unwrap();
 }
@@ -735,4 +999,48 @@ fn protected_git_indirection_requires_an_explicit_folder_choice() {
     );
     assert!(!discover::Access::default().allows(Path::new("/Users/user/Documents/project/.git")));
     std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn git_baseline_drops_future_times() {
+    assert_eq!(git_baseline(&[100, 5_000], 1_000), Some(100));
+    assert_eq!(git_baseline(&[5_000], 1_000), None);
+    assert_eq!(git_baseline(&[], 1_000), None);
+    assert_eq!(git_baseline(&[1_000, 900], 1_000), Some(1_000));
+}
+
+#[test]
+fn reflog_entries_after_the_tip_count_by_order_or_date() {
+    // Newest first: commit x (backdated), then reset back to t. x counts by order.
+    let e = [("t", 100), ("x", 50), ("t", 100), ("old", 40)];
+    assert_eq!(reflog_after_tip(&e, Some("t")), vec!["x"]);
+    // Commit x, then check out an older t never logged before. x counts by date.
+    assert_eq!(
+        reflog_after_tip(&[("t", 100), ("x", 200)], Some("t")),
+        vec!["x"]
+    );
+    // Older entries logged before the tip arrived (pre-rebase copies) do not count.
+    assert!(reflog_after_tip(&[("t", 100), ("pre", 90)], Some("t")).is_empty());
+    // A tip that is not in the log: every entry counts.
+    assert_eq!(
+        reflog_after_tip(&[("b", 2), ("a", 1)], Some("t")),
+        vec!["a", "b"]
+    );
+}
+
+#[test]
+fn branch_names_reach_renames_past_many_commits() {
+    let d = std::env::temp_dir().join(format!("procwho-wt-rename-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    sh_git(&d, &["init", "-q", "-b", "first"]);
+    sh_git(&d, &["commit", "-q", "--allow-empty", "-m", "a"]);
+    sh_git(&d, &["branch", "-m", "first", "second"]);
+    sh_git(&d, &["branch", "-m", "second", "now"]);
+    for i in 0..210 {
+        sh_git(&d, &["commit", "-q", "--allow-empty", "-m", &i.to_string()]);
+    }
+    let names = branch_names(&d.join(".git"), "now", Duration::from_secs(10));
+    assert_eq!(names, vec!["now", "second", "first"]);
+    std::fs::remove_dir_all(&d).unwrap();
 }

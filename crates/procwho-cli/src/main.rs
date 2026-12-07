@@ -3,6 +3,7 @@
 //! Read-only. No subcommand signals, stops, restarts or edits observed workloads.
 
 mod config_command;
+mod launch_agent;
 
 use procwho_proc::{SortKey, TopOpts};
 use std::io::Write;
@@ -23,12 +24,13 @@ COMMANDS
     findings   possible leftovers / runaways, with reasons
     unknown    workloads with weak or no ownership evidence
     sample     store one observation in the bounded history
-    watch      sample repeatedly in the foreground (no daemon)
+    watch      sample repeatedly in the foreground, or --install a LaunchAgent that samples
     history    stored trend of one workload
     export     redacted JSON inventory
     mcp        read-only MCP server over stdio
     config     resolved configuration and its sources
     worktrees  (alias wt) git worktrees: size, status, merged or stale, live use
+               (off unless \"worktrees_enabled\": true in config.json)
 
 OPTIONS
     -h, --help       show help (also per command)
@@ -44,7 +46,8 @@ ENVIRONMENT
     PROCWHO_REGISTRY   owner rules (default ~/.config/procwho/registry.json)
 
 procwho never stops, signals or changes observed workloads. Writes are limited to its own
-state, isolated temporary git objects, and explicitly requested exports.
+state, isolated temporary git objects, explicitly requested exports, and the one LaunchAgent
+plist that `watch --install` writes and `watch --uninstall` removes.
 ";
 
 fn help_for(cmd: &str) -> Option<&'static str> {
@@ -90,8 +93,20 @@ Workloads with weak or missing ownership evidence, worst first. Default -n 40.
 Store one observation in the history database (72 hour retention).
 ",
         "watch" => "procwho watch [--interval S] [--count N]
+procwho watch --install | --uninstall
 
 Sample in the foreground every S seconds (default 60). --count 0 (default) runs until Ctrl-C.
+
+--install writes ~/Library/LaunchAgents/dev.procwho.sample.plist, which runs this binary's
+absolute path with `sample` every 60 s, and loads it with `launchctl bootstrap gui/<uid>`.
+PROCWHO_STATE, PROCWHO_REGISTRY and PROCWHO_CONFIG are copied into the job when set. It
+refuses to replace a plist at that path that procwho did not write.
+--uninstall unloads the job with `launchctl bootout` and removes only that plist; the history
+is kept. Both print what they did. They are the only commands that write outside procwho's
+state directory.
+
+Worktree readiness (`procwho wt`) needs a day of history with no gap over an hour. The menu
+bar app also records a sample every minute while it runs.
 ",
         "history" => "procwho history <pid|name> [--hours H] [-n N]
 
@@ -266,8 +281,29 @@ fn run(cmd: &str, rest: &[String]) -> Result<Outcome, String> {
             text(procwho_proc::sample())
         }
         "watch" => {
-            let a = Args::parse(rest, &["--interval", "--count"], &[])?;
+            let a = Args::parse(
+                rest,
+                &["--interval", "--count"],
+                &["--install", "--uninstall"],
+            )?;
             a.no_positionals()?;
+            let (install, uninstall) = (a.has("--install"), a.has("--uninstall"));
+            if install || uninstall {
+                if (install && uninstall) || !a.flags.is_empty() {
+                    return Err(
+                        "unexpected options: --install and --uninstall take no other options"
+                            .into(),
+                    );
+                }
+                let agent = launch_agent::Agent::from_env()?;
+                let mut launchctl = launch_agent::system_launchctl;
+                let lines = if install {
+                    launch_agent::install(&agent, &mut launchctl)?
+                } else {
+                    launch_agent::uninstall(&agent, &mut launchctl)?
+                };
+                return text(Ok(lines.join("\n")));
+            }
             let interval = a.num("--interval", 60.0f64)?;
             let count = a.num("--count", 0u32)?;
             let stdout = std::io::stdout();
@@ -306,21 +342,53 @@ merged or stale, and whether a live process has its cwd inside it. Linked worktr
 --all. Read-only: no fetch, prune, remove or checkout; every git call runs with fsmonitor and the
 untracked cache off and --no-optional-locks. Squash/rebase merges are found with git merge-tree,
 which writes only to a temp object dir under a sandbox that denies other writes. The only files
-kept are the size cache (and the PR cache with --pr).
+kept are the size cache (and the PR cache with --pr). It never prints a command that deletes.
+
+Off by default. Turn it on with \"worktrees_enabled\": true in ~/.config/procwho/config.json
+(or the file PROCWHO_CONFIG names). While it is off, this command exits 2 and runs no git;
+--forget-known still works.
 
 VERDICTS (review labels, in precedence order; not instructions)
     missing       directory gone (git calls it prunable)
     orphaned-dir  has a .git file, but its main repo does not list it or no longer exists
     in-use        a live process cwd is inside it
+    scheduled     a launchd job (~/Library/LaunchAgents, /Library/LaunchAgents,
+                  /Library/LaunchDaemons), a crontab line or a keep provider mentions the
+                  worktree or a path in it: WorkingDirectory, Program, ProgramArguments,
+                  StandardOutPath or StandardErrorPath. A merged, clean worktree is review
+                  instead, with the job as a blocker
     has-work      tracked changes, untracked files, or commits on no remote whose changes are
                   not in the default branch
-    merged-idle   merged, clean, idle, unlocked. Merged = tip contained in the default branch,
-                  or all its changes already are (squash/rebase merge), or (--pr) a PR merged
-                  at exactly this tip; all as of the last fetch
-    merged-locked as merged-idle, but the worktree is locked (git worktree lock)
+    default-branch a checkout of the repo's default branch (say local main tracking
+                  origin/main). Merged trivially, but usually kept on purpose: not a leftover
+    ready         merged, clean, idle, unlocked, and every readiness check below passed
+    review        merged and clean, but at least one readiness check failed or is unknown.
+                  Merged = tip contained in the default branch, or all its changes already are
+                  (squash/rebase merge), or (--pr) a PR merged at exactly this tip into
+                  the default branch
+    merged-locked merged and clean, but the worktree is locked (git worktree lock)
     stale         not merged, clean, idle, no activity for --stale-days
     active        none of the above
     unknown       a needed fact could not be determined (see reasons / notes)
+
+READINESS CHECKS (ready needs every one to pass; unknown or unchecked counts as a blocker)
+    verdict, merged, clean, unpushed  the facts above
+    fetch          the repo was fetched within --fetch-days (merge facts go stale)
+    in-use         no live process cwd inside it (unknown with --no-procs)
+    last-seen      procwho's history (procwho watch) saw no process there; needs a history that
+                   spans --history-hours, has a sample from the last hour and no
+                   gap over an hour between samples
+    scheduled      no launchd plist, crontab line or keep provider names a path in it
+    recent-writes  no file outside rebuildable dirs was written in the last --recent-days
+                   after git last touched the worktree (a job writing logs, say)
+    agent-session  no Claude Code or Codex session file from the last --recent-days ran there
+    stash          no git stash was made on its branch
+    dependent-branches  no unmerged local branch is built on top of it
+    nested-repos   no other repository or worktree inside it
+    ignored-data   no gitignored files git cannot rebuild (.env*, *.db, data/, logs/, ...)
+    open-pr        no open PR from its branch (only with --pr)
+JSON has ready, blockers[] and checks[] {id, status, evidence, verify}; verify is a read-only
+command that shows the same fact.
 
 OPTIONS
     --json               machine-readable report (all matching worktrees unless -n is given)
@@ -328,14 +396,20 @@ OPTIONS
     --sort K             size (default), age, repo
     --verdict V          only this verdict
     --repo NAME          only repos whose name contains NAME
+    --check PATH         only this worktree, with its full readiness checklist whatever its
+                         verdict; found even outside the roots (repeatable)
     --all                include main checkouts
-    --no-size            skip disk usage
+    --no-size            skip disk usage (the readiness walk still runs, without sizes)
     --size-ttl MIN       reuse cached sizes younger than MIN minutes (default 30)
-    --no-procs           skip the process snapshot (in-use unknown; nothing labelled idle)
-    --pr                 ask GitHub which PRs were merged: one `gh pr list --state merged` per repo
-                         with a GitHub remote (10 s timeout, cached 6 h). Off by default. Only a PR
-                         merged at exactly the worktree's tip counts as merged
+    --no-procs           skip the process snapshot (in-use unknown; nothing is ready)
+    --no-schedules       skip reading launchd plists and crontab -l (nothing is ready)
+    --pr                 ask GitHub which PRs were merged or are open: two `gh pr list` calls per
+                         repo with a GitHub remote (10 s timeout; merged cached 6 h, open 10 min).
+                         Off by default. Only a PR merged at exactly the worktree's tip into the default branch counts
     --stale-days D       default from config, otherwise 7
+    --fetch-days D       last fetch older than D days blocks ready (config fetch_max_days, else 7)
+    --recent-days D      writes and agent sessions newer than D days block ready (default 7)
+    --history-hours H    process history must span H hours to count (default 24)
     --jobs N             worker threads (default 4)
     --root PATH          search root for repos, depth 3 (repeatable; replaces the defaults
                          existing developer directories at depth 3; Documents/Desktop excluded)
@@ -345,10 +419,19 @@ OPTIONS
     --forget-known        clear procwho's remembered repo list and exit
     --no-default-roots    scan only explicit --root paths and automatic discovery sources
 
-FLAGS (facts, not verdicts): upstream-gone, locked, detached.
+FLAGS (facts, not verdicts): upstream-gone, locked, detached, ignored-data.
+    ignored-data  a merged or stale worktree holds gitignored files git cannot rebuild (.env*,
+                  state/, data/, *.db, logs/, output/, ...). Anything ignored that is not a
+                  rebuildable cache counts. The row shows the size; JSON has ignored_data
+                  {bytes, count, top: [{path, bytes}]}. Removing the worktree deletes these.
 
-Merged / ahead data is only as fresh as each repo's last fetch. Sizes are allocated blocks; APFS
-clones can make them larger than what removal would free. JSON has schema_version 3 (see docs/JSON.md).
+Merged rows say how merged was decided: (basis: ancestor), (basis: content, squash/rebase) or
+(basis: pr #N); JSON has merge_basis. Merged / ahead data is only as fresh as each repo's last
+fetch (FETCH_HEAD in the common git dir): JSON has fetched_at and fetch_age_secs per worktree,
+and rows add \"fetched 3d ago\" once the last fetch is older than 24 hours. Sizes are allocated
+blocks; APFS clones can make them larger than what removal would free. The table ends with
+\"N ready (size), M need review\" and the most common blockers. JSON has schema_version 4 (see
+docs/JSON.md).
 ";
 
 fn worktrees(rest: &[String]) -> Result<String, String> {
@@ -364,11 +447,16 @@ fn worktrees(rest: &[String]) -> Result<String, String> {
             "--size-ttl",
             "--root",
             "--container",
+            "--check",
+            "--fetch-days",
+            "--recent-days",
+            "--history-hours",
         ],
         &[
             "--json",
             "--no-size",
             "--no-procs",
+            "--no-schedules",
             "--all",
             "--pr",
             "--suggest-roots",
@@ -426,6 +514,8 @@ fn worktrees(rest: &[String]) -> Result<String, String> {
     let config = procwho_proc::config::LoadedConfig::from_env(&procwho_wt::discover::home());
     let d = config_command::worktree_defaults(&config);
     let roots = all("--root");
+    // A path asked for with --check is discovered even outside the roots, main checkout or not.
+    let check_paths: Vec<std::path::PathBuf> = all("--check").into_iter().map(|(p, _)| p).collect();
     let o = procwho_wt::Options {
         roots: if a.has("--no-default-roots") && roots.is_empty() {
             Vec::new()
@@ -439,8 +529,9 @@ fn worktrees(rest: &[String]) -> Result<String, String> {
             .iter()
             .cloned()
             .chain(all("--container"))
+            .chain(check_paths.iter().map(|p| (p.clone(), 0)))
             .collect(),
-        include_main: a.has("--all"),
+        include_main: a.has("--all") || !check_paths.is_empty(),
         size: !a.has("--no-size"),
         size_ttl_min: a.num("--size-ttl", 30u64)?,
         stale_days: a.num("--stale-days", d.stale_days)?,
@@ -449,22 +540,36 @@ fn worktrees(rest: &[String]) -> Result<String, String> {
         verdict,
         repo: a.value("--repo").map(str::to_string),
         pr: a.has("--pr"),
+        fetch_max_days: a.num("--fetch-days", d.fetch_max_days)?,
+        recent_days: a.num("--recent-days", d.recent_days)?,
+        history_min_hours: a.num("--history-hours", d.history_min_hours)?,
+        check_paths,
+        schedules: if a.has("--no-schedules") {
+            procwho_wt::Schedules::Off
+        } else {
+            procwho_wt::Schedules::System
+        },
         ..d
     };
-    let live: Option<Vec<procwho_wt::LiveUse>> = (!a.has("--no-procs")).then(|| {
-        procwho_proc::Snapshot::collect()
-            .live_uses()
-            .into_iter()
-            .map(|u| procwho_wt::LiveUse {
-                pid: u.pid,
-                cwd: u.cwd,
-                workload: u.workload,
-                kind: u.kind,
-                agent_related: u.agent_related,
-            })
-            .collect()
-    });
+    let mut o = o;
+    procwho_mcp::worktree_inputs::add_readiness_inputs(&mut o, &config);
+    let live: Option<Vec<procwho_wt::LiveUse>> = (!a.has("--no-procs"))
+        .then(|| procwho_mcp::worktree_inputs::live_uses(&procwho_proc::Snapshot::collect()));
     let mut report = procwho_wt::scan(&o, live.as_deref());
+    if !o.check_paths.is_empty() {
+        let wanted: Vec<std::path::PathBuf> = o
+            .check_paths
+            .iter()
+            .flat_map(|p| [p.clone(), procwho_wt::discover::canon(p)])
+            .collect();
+        report.worktrees.retain(|w| {
+            let p = std::path::Path::new(&w.path);
+            wanted.iter().any(|x| x == p) || wanted.contains(&procwho_wt::discover::canon(p))
+        });
+        if report.worktrees.is_empty() {
+            return Err("--check: no worktree found at that path".into());
+        }
+    }
     report.notes.extend(config.notes);
     if a.has("--json") {
         if let Some(n) = a.value("-n") {
@@ -510,6 +615,12 @@ fn main() -> ExitCode {
         if wants_help {
             print!("{WT_HELP}");
             return ExitCode::SUCCESS;
+        }
+        // --forget-known only clears procwho's own state, so it works with detection off.
+        let config = procwho_proc::config::LoadedConfig::from_env(&procwho_wt::discover::home());
+        if !config.worktrees_enabled() && !rest.iter().any(|a| a == "--forget-known") {
+            eprintln!("procwho worktrees: {}", procwho_proc::config::WORKTREES_OFF);
+            return ExitCode::from(2);
         }
         return match worktrees(&rest) {
             Ok(t) => {

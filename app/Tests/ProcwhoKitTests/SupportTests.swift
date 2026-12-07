@@ -151,4 +151,17 @@ struct FirstRunPresentationTests {
         #expect(config.folders(roots: []) == ["/Users/user/code", "/Users/user/.codex/worktrees"])
         #expect(config.folders(roots: ["/Users/user/projects"]) == ["/Users/user/projects", "/Users/user/.codex/worktrees"])
     }
+
+    @Test func worktreeDetectionIsOnOnlyWhenConfigSaysSo() throws {
+        let scan = #""worktree_scan":{"containers":[]}"#
+        func decode(_ values: String) throws -> WorktreeSearchConfiguration {
+            try ProcwhoJSON.decode(WorktreeSearchConfiguration.self, from: Data("{\"config_file\":\"/Users/user/.config/procwho/config.json\",\"values\":{\(values)},\(scan)}".utf8))
+        }
+        // An older CLI without the key counts as off.
+        #expect(try !decode(#""worktree_roots":[]"#).worktreesEnabled)
+        #expect(try !decode(#""worktree_roots":[],"worktrees_enabled":false"#).worktreesEnabled)
+        let on = try decode(#""worktree_roots":[],"worktrees_enabled":true"#)
+        #expect(on.worktreesEnabled)
+        #expect(on.configFile == "/Users/user/.config/procwho/config.json")
+    }
 }

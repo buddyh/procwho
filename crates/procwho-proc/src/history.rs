@@ -2,7 +2,9 @@
 //!
 //! Tables: `sample` (one row per observation), `wlmeta` (workload ids), `wl` (one compact row
 //! per workload per observation) and `inst` (one row per process instance, keyed by the kernel
-//! unique id). The database lives only in the state directory.
+//! unique id), and `cwd` (one row per working directory and workload, with the last time it
+//! was seen; feeds the worktree "last seen in use" check). The database lives only in the
+//! state directory.
 
 use crate::model::*;
 use crate::snapshot::Snapshot;
@@ -18,7 +20,40 @@ CREATE TABLE IF NOT EXISTS wl(ts REAL, id INT, procs INT, fp INT, rss INT,
 CREATE TABLE IF NOT EXISTS inst(uniq INT PRIMARY KEY, pid INT, start REAL, key TEXT, sig TEXT, cmd TEXT,
     first_ts REAL, last_ts REAL, cpu_first INT, cpu_last INT, fp_first INT, fp_last INT, fp_peak INT);
 CREATE INDEX IF NOT EXISTS inst_last_ts ON inst(last_ts);
+CREATE TABLE IF NOT EXISTS cwd(path TEXT, name TEXT, kind TEXT, procs INT, first_ts REAL, last_ts REAL,
+    PRIMARY KEY(path,name)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v REAL);
 ";
+
+/// One working directory a workload had, with the last observation that saw it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CwdSeen {
+    pub path: String,
+    pub name: String,
+    pub kind: String,
+    /// Processes of this workload in that directory at the last observation.
+    pub procs: i64,
+    pub first_ts: f64,
+    pub last_ts: f64,
+}
+
+/// Every stored working directory, plus the span of observations they come from.
+#[derive(Debug, Clone, Default)]
+pub struct CwdHistory {
+    pub rows: Vec<CwdSeen>,
+    /// Oldest and newest stored observation; `None` when there are none.
+    pub oldest_sample: Option<f64>,
+    pub newest_sample: Option<f64>,
+    pub samples: i64,
+    /// Longest stretch between two consecutive samples in that span, in seconds.
+    pub max_gap: Option<f64>,
+    /// An older stretch of samples exists before a gap; it is not counted as coverage.
+    pub earlier_gap: bool,
+}
+
+/// Samples further apart than this end the run of samples that counts as coverage. Matches
+/// the worktree readiness rule (`procwho_wt::readiness::HISTORY_MAX_GAP_SECS`).
+pub const CONTIGUOUS_GAP_S: f64 = 3600.0;
 
 /// One stored observation of one workload.
 #[derive(Debug, Clone, Copy)]
@@ -202,6 +237,33 @@ impl History {
                 .map_err(err)?;
             }
         }
+        {
+            // Working directories per workload. `/` is where launchd starts most daemons; it says
+            // nothing about where work happens.
+            let mut seen: HashMap<(&str, &str), (&str, i64)> = HashMap::new();
+            for p in &snap.procs {
+                if !p.readable || p.cwd.is_empty() || p.cwd == "/" {
+                    continue;
+                }
+                let w = &snap.workloads[p.wl];
+                seen.entry((p.cwd.as_str(), w.name.as_str()))
+                    .or_insert((w.kind.as_str(), 0))
+                    .1 += 1;
+            }
+            let mut up = tx
+                .prepare_cached("INSERT INTO cwd VALUES(?,?,?,?,?,?) ON CONFLICT(path,name) DO UPDATE SET kind=excluded.kind, procs=excluded.procs, last_ts=excluded.last_ts")
+                .map_err(err)?;
+            for ((path, name), (kind, n)) in seen {
+                up.execute(params![path, name, kind, n, ts, ts])
+                    .map_err(err)?;
+            }
+            // Which samples recorded working directories: an older procwho records samples
+            // without them, and those must not count as coverage.
+            tx.execute("INSERT OR IGNORE INTO meta VALUES('cwd_since', ?)", [ts])
+                .map_err(err)?;
+            tx.execute("INSERT OR REPLACE INTO meta VALUES('cwd_last', ?)", [ts])
+                .map_err(err)?;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO sample VALUES(?,?,?,?)",
             params![
@@ -220,6 +282,8 @@ impl History {
         tx.execute("DELETE FROM inst WHERE last_ts<?", [cut])
             .map_err(err)?;
         tx.execute("DELETE FROM wlmeta WHERE last_ts<?", [cut])
+            .map_err(err)?;
+        tx.execute("DELETE FROM cwd WHERE last_ts<?", [cut])
             .map_err(err)?;
         let n: i64 = tx
             .query_row("SELECT count(*) FROM sample", [], |r| r.get(0))
@@ -279,6 +343,85 @@ impl History {
             }
         }
         out
+    }
+
+    /// Every stored working directory, read without creating or changing anything: the
+    /// database is opened read-only, and `Ok(None)` means there is no history at all.
+    /// An `Err` names what could not be read (for example a database from before cwd rows).
+    pub fn read_cwds(state: &Path) -> Result<Option<CwdHistory>, String> {
+        use rusqlite::OpenFlags;
+        let path = db_path(state);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(err)?;
+        conn.busy_timeout(std::time::Duration::from_secs(2))
+            .map_err(err)?;
+        let meta = |k: &str| -> Result<Option<f64>, String> {
+            conn.query_row("SELECT v FROM meta WHERE k=?", [k], |r| r.get(0))
+                .optional()
+                .map_err(|e| format!("history has no working directories yet ({e})"))
+        };
+        let (Some(since), Some(last)) = (meta("cwd_since")?, meta("cwd_last")?) else {
+            return Err(
+                "history has no working directories yet (recorded by an older procwho)".into(),
+            );
+        };
+        // Only samples that recorded working directories count.
+        let mut ts: Vec<f64> = Vec::new();
+        {
+            let mut st = conn
+                .prepare("SELECT ts FROM sample WHERE ts>=? AND ts<=? ORDER BY ts")
+                .map_err(err)?;
+            let rows = st
+                .query_map([since, last], |r| r.get::<_, f64>(0))
+                .map_err(err)?;
+            for t in rows {
+                ts.push(t.map_err(err)?);
+            }
+        }
+        // Coverage is the newest unbroken run: walk back from the newest sample until two
+        // samples are more than CONTIGUOUS_GAP_S apart. An old gap (a sampler stopped and
+        // restarted) then stops mattering once a full run has built up after it.
+        let mut start = ts.len().saturating_sub(1);
+        while start > 0 && ts[start] - ts[start - 1] <= CONTIGUOUS_GAP_S {
+            start -= 1;
+        }
+        let run = &ts[start.min(ts.len())..];
+        let samples = run.len() as i64;
+        let oldest = run.first().copied();
+        let newest = run.last().copied();
+        let max_gap = run.windows(2).map(|w| w[1] - w[0]).reduce(f64::max);
+        let earlier_gap = start > 0;
+        let mut st = conn
+            .prepare("SELECT path,name,kind,procs,first_ts,last_ts FROM cwd")
+            .map_err(|e| format!("history has no working directories yet ({e})"))?;
+        let rows = st
+            .query_map([], |r| {
+                Ok(CwdSeen {
+                    path: r.get(0)?,
+                    name: r.get(1)?,
+                    kind: r.get(2)?,
+                    procs: r.get(3)?,
+                    first_ts: r.get(4)?,
+                    last_ts: r.get(5)?,
+                })
+            })
+            .map_err(err)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(err)?;
+        Ok(Some(CwdHistory {
+            rows,
+            oldest_sample: oldest,
+            newest_sample: newest,
+            samples,
+            max_gap,
+            earlier_gap,
+        }))
     }
 
     #[cfg(test)]

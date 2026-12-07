@@ -90,12 +90,32 @@ public struct WorktreesDoc: Decodable, Sendable {
     public var worktreesFound: Int?
     public var searchedFolders: [String]?
     @LossyList public var totals: [VerdictTotal]
+    public var readiness: Readiness?
     @LossyList public var repos: [RepoInfo]
     @LossyList public var worktrees: [Worktree]
     @LossyList public var notes: [String]
 
-    /// "reclaimable if all merged-idle were removed" arithmetic.
-    public var mergedIdle: VerdictTotal? { totals.first { $0.verdict == "merged-idle" } }
+    /// Worktrees whose every readiness check passed.
+    public var ready: VerdictTotal? { totals.first { $0.verdict == "ready" } }
+    /// Merged worktrees with at least one blocker (`review` and `merged-locked`).
+    public var reviewCount: Int {
+        readiness?.review ?? totals.filter { ["review", "merged-locked"].contains($0.verdict) }.reduce(0) { $0 + ($1.count ?? 0) }
+    }
+}
+
+/// How many merged worktrees are ready and how many need review.
+public struct Readiness: Decodable, Sendable, Equatable {
+    public var ready: Int?
+    public var readyBytes: Int64?
+    public var review: Int?
+}
+
+/// One readiness check: pass, fail or unknown, with evidence and a read-only verify command.
+public struct ReadinessCheck: Decodable, Sendable, Equatable, Identifiable {
+    public var id: String
+    public var status: String
+    public var evidence: String?
+    public var verify: String?
 }
 
 public struct VerdictTotal: Decodable, Sendable, Identifiable, Equatable {
@@ -135,19 +155,31 @@ public struct Worktree: Decodable, Sendable, Identifiable, Equatable {
     public var idleSecs: Double?
     public var inUse: Bool?
     public var exists: Bool?
+    public var ready: Bool?
+    @LossyList public var blockers: [String]
+    @LossyList public var checks: [ReadinessCheck]
 
     public var id: String { path }
+    /// Checks that did not pass, in report order.
+    public var blockingChecks: [ReadinessCheck] { checks.filter { $0.status != "pass" } }
 }
 
 /// Read-only CLI configuration inspection supplies exact default folders before a scan.
 public struct WorktreeSearchConfiguration: Decodable, Sendable {
-    public struct Values: Decodable, Sendable { public var worktreeRoots: [String] }
+    public struct Values: Decodable, Sendable {
+        public var worktreeRoots: [String]
+        /// Missing from CLIs older than the setting; treated as off, like a missing key.
+        public var worktreesEnabled: Bool?
+    }
+    public var configFile: String?
     public struct Scan: Decodable, Sendable {
         public struct Folder: Decodable, Sendable { public var path: String }
         public var containers: [Folder]
     }
     public var values: Values
     public var worktreeScan: Scan
+    /// Worktree detection is on only when config.json sets "worktrees_enabled": true.
+    public var worktreesEnabled: Bool { values.worktreesEnabled == true }
     public func folders(roots: [String]) -> [String] {
         (roots.isEmpty ? values.worktreeRoots : roots) + worktreeScan.containers.map(\.path)
     }

@@ -8,6 +8,7 @@ fn scripted_stdio_session() {
     let home = std::env::temp_dir().join(format!("procwho-mcp-session-{}", std::process::id()));
     std::fs::create_dir_all(&home).unwrap();
     let state = home.join("state");
+    std::fs::write(home.join("config.json"), r#"{"worktrees_enabled":true}"#).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_procwho-mcp"))
         .env("HOME", &home)
         .env("PROCWHO_STATE", &state)
@@ -60,7 +61,7 @@ fn scripted_stdio_session() {
     );
     let list = read(&mut output);
     let tools = list["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 7);
     for tool in tools {
         assert_eq!(tool["annotations"]["readOnlyHint"], true);
         assert_eq!(tool["annotations"]["destructiveHint"], false);
@@ -73,6 +74,10 @@ fn scripted_stdio_session() {
         ("procwho_findings", json!({})),
         ("procwho_top", json!({"sort":"not_in_ram","limit":2})),
         ("procwho_worktrees", json!({"limit":1,"measure_size":false})),
+        (
+            "procwho_worktree_check",
+            json!({"paths":["/nonexistent/procwho-check"]}),
+        ),
         ("procwho_whoami", json!({})),
     ];
     for (index, (name, arguments)) in calls.into_iter().enumerate() {
@@ -136,6 +141,12 @@ fn scripted_stdio_session() {
             "procwho_worktrees" => {
                 assert!(data["data"]["worktrees"].as_array().unwrap().len() <= 1)
             }
+            "procwho_worktree_check" => {
+                let row = &data["data"]["worktrees"][0];
+                assert_eq!(row["found"], false);
+                assert_eq!(row["ready"], false);
+                assert_eq!(data["data"]["all_ready"], false);
+            }
             "procwho_whoami" => assert!(
                 ["unknown", "identified"].contains(&data["data"]["identity"].as_str().unwrap())
             ),
@@ -197,4 +208,49 @@ fn scripted_stdio_session() {
         "read-only tools must not create history or a size cache by default"
     );
     std::fs::remove_dir_all(home).unwrap();
+}
+
+/// With no config, both worktree tools answer with an error naming the setting and scan nothing.
+#[test]
+fn worktree_tools_are_off_by_default() {
+    let home = std::env::temp_dir().join(format!("procwho-mcp-off-{}", std::process::id()));
+    std::fs::create_dir_all(&home).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_procwho-mcp"))
+        .env("HOME", &home)
+        .env("PROCWHO_STATE", home.join("state"))
+        .env("PROCWHO_CONFIG", home.join("missing.json"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let calls = [
+        json!({"name":"procwho_worktrees","arguments":{}}),
+        json!({"name":"procwho_worktree_check","arguments":{"paths":["/nonexistent/x"]}}),
+    ];
+    for (id, params) in calls.into_iter().enumerate() {
+        let mut params = params;
+        params["_meta"] = json!({"io.modelcontextprotocol/protocolVersion":procwho_mcp::PROTOCOL_VERSION,
+            "io.modelcontextprotocol/clientCapabilities":{}});
+        let request = json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params});
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        assert!(output.read_line(&mut line).unwrap() > 0);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let data = &reply["result"]["structuredContent"]["data"];
+        assert_eq!(data["worktrees_enabled"], false);
+        assert!(data["error"]
+            .as_str()
+            .unwrap()
+            .contains("\"worktrees_enabled\": true"));
+    }
+    drop(input);
+    child.wait().unwrap();
+    // Nothing was scanned, so procwho did not remember any repository.
+    assert!(!home.join("state/known-repos.json").exists());
+    let _ = std::fs::remove_dir_all(&home);
 }

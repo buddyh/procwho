@@ -32,12 +32,13 @@ pub mod naming_rule;
 pub mod providers;
 pub mod redact;
 pub mod render;
+pub mod sessions;
 pub mod snapshot;
 pub mod status;
 pub mod sys;
 
 pub use findings::{findings, Finding};
-pub use history::{History, RecordInfo, TrendRow};
+pub use history::{CwdHistory, CwdSeen, History, RecordInfo, TrendRow, CONTIGUOUS_GAP_S};
 pub use model::{Config, Proc, Workload, MIB, RETENTION_H};
 pub use render::{
     export, findings_cmd, history, sample, top, tree, unknown, watch, why, RevealAction, SortKey,
@@ -237,6 +238,58 @@ mod tests {
         assert_eq!(r2.samples, 2);
         let k = &b.workloads[0].key;
         assert!(!h.trend(k, 1.0).is_empty());
+        // Working directories are stored once per directory and workload, never `/`.
+        let c = History::read_cwds(&dir).unwrap().unwrap();
+        assert_eq!(c.samples, 2);
+        assert!(c.newest_sample >= c.oldest_sample);
+        assert!(c
+            .rows
+            .iter()
+            .all(|r| r.path != "/" && r.last_ts >= r.first_ts));
+        let me = b.proc_by_pid(std::process::id() as i32).unwrap();
+        if !me.cwd.is_empty() && me.cwd != "/" {
+            assert!(c.rows.iter().any(|r| r.path == me.cwd), "own cwd stored");
+        }
+        assert!(History::read_cwds(&dir.join("none")).unwrap().is_none());
+        assert!(c.max_gap.is_some_and(|g| g >= 0.0));
+        // Samples from before cwd tracking (an older procwho) do not count as coverage.
+        drop(h);
+        let conn = rusqlite::Connection::open(dir.join("history.db")).unwrap();
+        conn.execute("INSERT INTO sample VALUES(1.0, 1, 1.0, 1)", [])
+            .unwrap();
+        drop(conn);
+        let c2 = History::read_cwds(&dir).unwrap().unwrap();
+        assert_eq!(c2.samples, 2);
+        assert_eq!(c2.oldest_sample, c.oldest_sample);
+        let conn = rusqlite::Connection::open(dir.join("history.db")).unwrap();
+        conn.execute("DELETE FROM meta", []).unwrap();
+        drop(conn);
+        assert!(History::read_cwds(&dir)
+            .unwrap_err()
+            .contains("older procwho"));
+
+        // Only the newest unbroken run counts: samples before a gap over an hour do not.
+        let mut h = History::open(&dir).unwrap();
+        h.record(&b).unwrap();
+        drop(h);
+        let conn = rusqlite::Connection::open(dir.join("history.db")).unwrap();
+        let newest: f64 = conn
+            .query_row("SELECT max(ts) FROM sample", [], |r| r.get(0))
+            .unwrap();
+        conn.execute(
+            "UPDATE meta SET v=? WHERE k='cwd_since'",
+            [newest - 30_000.0],
+        )
+        .unwrap();
+        for t in [newest - 30_000.0, newest - 29_000.0, newest - 2_000.0] {
+            conn.execute("INSERT OR REPLACE INTO sample VALUES(?, 1, 1.0, 1)", [t])
+                .unwrap();
+        }
+        drop(conn);
+        let c3 = History::read_cwds(&dir).unwrap().unwrap();
+        assert!(c3.earlier_gap, "{c3:?}");
+        assert!(c3.max_gap.is_none_or(|g| g <= CONTIGUOUS_GAP_S), "{c3:?}");
+        assert_eq!(c3.oldest_sample, Some(newest - 2_000.0), "{c3:?}");
         let _ = std::fs::remove_dir_all(dir);
     }
 }

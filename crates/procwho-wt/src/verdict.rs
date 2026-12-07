@@ -3,18 +3,29 @@
 use serde::Serialize;
 
 /// Review label, decided in this precedence:
-/// `missing` > `orphaned-dir` > `in-use` > `has-work` > `merged-idle` > `merged-locked` >
-/// `stale` > `active`,
+/// `missing` > `orphaned-dir` > `in-use` > `scheduled` > `has-work` > `default-branch` >
+/// `ready` / `review` > `merged-locked` > `stale` > `active`,
 /// with `unknown` whenever a fact needed for the decision could not be determined.
+///
+/// A merged, clean, unlocked worktree that is not the default branch is `review`, or `ready`
+/// when every readiness check passes ([`crate::readiness`]). A scheduled job that references
+/// such a worktree makes it `review` (the job is listed as a blocker), not `scheduled`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Verdict {
     Missing,
     OrphanedDir,
     InUse,
+    /// A launchd job or crontab line references a path in it.
+    Scheduled,
     HasWork,
-    MergedIdle,
-    /// Merged, clean and idle, but `git worktree lock`ed.
+    /// A checkout of the repository's default branch: merged trivially, usually kept on purpose.
+    DefaultBranch,
+    /// Merged, clean, idle, and every readiness check passed.
+    Ready,
+    /// Merged and clean, but at least one readiness check failed or is unknown.
+    Review,
+    /// Merged and clean, but `git worktree lock`ed.
     MergedLocked,
     Stale,
     Active,
@@ -22,12 +33,15 @@ pub enum Verdict {
 }
 
 impl Verdict {
-    pub const ALL: [Verdict; 9] = [
+    pub const ALL: [Verdict; 12] = [
         Verdict::Missing,
         Verdict::OrphanedDir,
         Verdict::InUse,
+        Verdict::Scheduled,
         Verdict::HasWork,
-        Verdict::MergedIdle,
+        Verdict::DefaultBranch,
+        Verdict::Ready,
+        Verdict::Review,
         Verdict::MergedLocked,
         Verdict::Stale,
         Verdict::Active,
@@ -39,8 +53,11 @@ impl Verdict {
             Verdict::Missing => "missing",
             Verdict::OrphanedDir => "orphaned-dir",
             Verdict::InUse => "in-use",
+            Verdict::Scheduled => "scheduled",
             Verdict::HasWork => "has-work",
-            Verdict::MergedIdle => "merged-idle",
+            Verdict::DefaultBranch => "default-branch",
+            Verdict::Ready => "ready",
+            Verdict::Review => "review",
             Verdict::MergedLocked => "merged-locked",
             Verdict::Stale => "stale",
             Verdict::Active => "active",
@@ -52,11 +69,45 @@ impl Verdict {
     ///
     /// ```
     /// use procwho_wt::Verdict;
-    /// assert_eq!(Verdict::parse("merged-idle"), Some(Verdict::MergedIdle));
+    /// assert_eq!(Verdict::parse("ready"), Some(Verdict::Ready));
+    /// assert_eq!(Verdict::parse("merged-idle"), None);
     /// assert_eq!(Verdict::parse("nope"), None);
     /// ```
     pub fn parse(s: &str) -> Option<Verdict> {
         Verdict::ALL.into_iter().find(|v| v.as_str() == s)
+    }
+}
+
+/// How "merged" was decided, in the order the checks are trusted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MergeBasis {
+    /// The tip is an ancestor of the default branch.
+    Ancestor,
+    /// Every change on the branch is already in the default branch (squash or rebase merge).
+    Content,
+    /// A GitHub PR was merged with exactly this tip as its head (`--pr`).
+    Pr,
+}
+
+impl MergeBasis {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MergeBasis::Ancestor => "ancestor",
+            MergeBasis::Content => "content",
+            MergeBasis::Pr => "pr",
+        }
+    }
+}
+
+/// Which check says the branch is merged, if any: ancestry, then content, then PR.
+pub fn merge_basis(f: &Facts) -> Option<MergeBasis> {
+    if f.merged == Some(true) {
+        Some(MergeBasis::Ancestor)
+    } else if f.content_merged == Some(true) {
+        Some(MergeBasis::Content)
+    } else {
+        f.pr_merged_at_tip.map(|_| MergeBasis::Pr)
     }
 }
 
@@ -71,10 +122,14 @@ pub struct Facts {
     pub in_use: Option<bool>,
     pub in_use_workloads: Vec<String>,
     pub in_use_procs: usize,
+    /// Scheduled jobs (launchd, cron) that reference a path in it, one description each.
+    pub scheduled: Vec<String>,
     pub tracked: Option<u32>,
     pub untracked: Option<u32>,
     pub unpushed: Option<u32>,
     pub merged: Option<bool>,
+    /// The branch is the repository's default branch, e.g. local `main` for `origin/main`.
+    pub on_default_branch: bool,
     /// Every change on the branch is already in the default branch (squash/rebase merge).
     pub content_merged: Option<bool>,
     /// Number of a GitHub PR merged at exactly this tip (`--pr`).
@@ -140,20 +195,19 @@ pub fn decide(f: &Facts) -> (Verdict, Vec<String>) {
         Some(false) => r.push("no live process has its cwd here".into()),
         None => r.push("in-use not checked".into()),
     }
-
     let target = f.default_ref.as_deref().unwrap_or("default branch");
     let idle = f.in_use == Some(false);
     // Merged by ancestry, or its changes are all in the default branch.
-    let merged_by = if f.merged == Some(true) {
-        Some(format!("tip is contained in {target} (as of last fetch)"))
-    } else if f.content_merged == Some(true) {
-        Some(format!(
+    let merged_by = merge_basis(f).map(|b| match b {
+        MergeBasis::Ancestor => format!("tip is contained in {target} (as of last fetch)"),
+        MergeBasis::Content => format!(
             "all changes on this branch are already in {target} (squash or rebase merge), as of last fetch"
-        ))
-    } else {
-        f.pr_merged_at_tip
-            .map(|n| format!("GitHub PR #{n} was merged with exactly this tip as its head"))
-    };
+        ),
+        MergeBasis::Pr => format!(
+            "GitHub PR #{} was merged with exactly this tip as its head",
+            f.pr_merged_at_tip.unwrap_or_default()
+        ),
+    });
 
     // has-work: any known positive is enough. Unpushed commits whose changes are already in
     // the default branch are not work.
@@ -179,6 +233,22 @@ pub fn decide(f: &Facts) -> (Verdict, Vec<String>) {
         None if merged_by.is_some() => clean = "clean".into(),
         None => unknown.push("unpushed commits"),
     }
+    // A merged, clean candidate stays a removal candidate with the job as a blocker; anything
+    // else that a job references is `scheduled`.
+    if !f.scheduled.is_empty() {
+        r.push(format!(
+            "referenced by scheduled job(s): {}",
+            f.scheduled.join("; ")
+        ));
+        let candidate = work.is_empty()
+            && unknown.is_empty()
+            && !f.on_default_branch
+            && !f.locked
+            && merged_by.is_some();
+        if !candidate {
+            return (Verdict::Scheduled, r);
+        }
+    }
     r.extend(f.context.iter().cloned());
     if !work.is_empty() {
         r.extend(work);
@@ -190,17 +260,19 @@ pub fn decide(f: &Facts) -> (Verdict, Vec<String>) {
     }
     r.push(clean);
 
+    if f.on_default_branch {
+        r.push(format!(
+            "checkout of the default branch ({target}), usually kept on purpose rather than a leftover"
+        ));
+        return (Verdict::DefaultBranch, r);
+    }
     if let Some(why) = merged_by {
         r.push(why);
-        if !idle {
-            r.push("would be merged-idle, but in-use was not checked".into());
-            return (Verdict::Unknown, r);
-        }
         if f.locked {
-            r.push("locked, so merged-locked rather than merged-idle".into());
+            r.push("locked, so merged-locked rather than ready or review".into());
             return (Verdict::MergedLocked, r);
         }
-        return (Verdict::MergedIdle, r);
+        return (Verdict::Review, r);
     }
     match f.merged {
         None => {
@@ -298,13 +370,117 @@ mod tests {
                 }),
                 Verdict::HasWork,
             ),
-            (Box::new(|f| f.merged = Some(true)), Verdict::MergedIdle),
+            (Box::new(|f| f.merged = Some(true)), Verdict::Review),
+            // A scheduled job keeps a merged, clean worktree in review, and others scheduled.
+            (
+                Box::new(|f| {
+                    f.scheduled = vec!["launchd job j".into()];
+                    f.merged = Some(true)
+                }),
+                Verdict::Review,
+            ),
+            (
+                Box::new(|f| {
+                    f.scheduled = vec!["launchd job j".into()];
+                    f.merged = Some(true);
+                    f.locked = true
+                }),
+                Verdict::Scheduled,
+            ),
+            (
+                Box::new(|f| {
+                    f.scheduled = vec!["launchd job j".into()];
+                    f.merged = Some(true);
+                    f.untracked = Some(1)
+                }),
+                Verdict::Scheduled,
+            ),
+            (
+                Box::new(|f| {
+                    f.scheduled = vec!["launchd job j".into()];
+                    f.idle_secs = Some(30 * 86400)
+                }),
+                Verdict::Scheduled,
+            ),
+            (
+                Box::new(|f| f.scheduled = vec!["crontab line `x`".into()]),
+                Verdict::Scheduled,
+            ),
+            (
+                Box::new(|f| {
+                    f.scheduled = vec!["launchd job j".into()];
+                    f.tracked = Some(2);
+                    f.on_default_branch = true
+                }),
+                Verdict::Scheduled,
+            ),
+            (
+                Box::new(|f| {
+                    f.scheduled = vec!["launchd job j".into()];
+                    f.in_use = None
+                }),
+                Verdict::Scheduled,
+            ),
+            (
+                Box::new(|f| {
+                    f.scheduled = vec!["launchd job j".into()];
+                    f.in_use = Some(true)
+                }),
+                Verdict::InUse,
+            ),
+            (
+                Box::new(|f| {
+                    f.scheduled = vec!["launchd job j".into()];
+                    f.exists = false
+                }),
+                Verdict::Missing,
+            ),
+            // A checkout of the default branch is not a merged leftover.
+            (
+                Box::new(|f| {
+                    f.on_default_branch = true;
+                    f.merged = Some(true)
+                }),
+                Verdict::DefaultBranch,
+            ),
+            (
+                Box::new(|f| {
+                    f.on_default_branch = true;
+                    f.merged = Some(true);
+                    f.locked = true;
+                    f.idle_secs = Some(90 * 86400)
+                }),
+                Verdict::DefaultBranch,
+            ),
+            (
+                Box::new(|f| {
+                    f.on_default_branch = true;
+                    f.merged = Some(true);
+                    f.untracked = Some(1)
+                }),
+                Verdict::HasWork,
+            ),
+            (
+                Box::new(|f| {
+                    f.on_default_branch = true;
+                    f.merged = Some(true);
+                    f.in_use = Some(true)
+                }),
+                Verdict::InUse,
+            ),
+            (
+                Box::new(|f| {
+                    f.on_default_branch = true;
+                    f.tracked = None
+                }),
+                Verdict::Unknown,
+            ),
             (
                 Box::new(|f| {
                     f.merged = Some(true);
                     f.idle_secs = Some(90 * 86400)
                 }),
-                Verdict::MergedIdle,
+                Verdict::Review,
             ),
             (Box::new(|f| f.idle_secs = Some(8 * 86400)), Verdict::Stale),
             (Box::new(|f| f.idle_secs = Some(6 * 86400)), Verdict::Active),
@@ -317,7 +493,7 @@ mod tests {
                     f.in_use = None;
                     f.merged = Some(true)
                 }),
-                Verdict::Unknown,
+                Verdict::Review,
             ),
             (
                 Box::new(|f| {
@@ -334,7 +510,7 @@ mod tests {
                 Verdict::HasWork,
             ),
             (Box::new(|f| f.in_use = None), Verdict::Active),
-            // Locked is never merged-idle: merged-locked instead; locked keeps other verdicts.
+            // Locked is never ready or review: merged-locked instead; locked keeps other verdicts.
             (
                 Box::new(|f| {
                     f.locked = true;
@@ -348,7 +524,7 @@ mod tests {
                     f.merged = Some(true);
                     f.in_use = None
                 }),
-                Verdict::Unknown,
+                Verdict::MergedLocked,
             ),
             (
                 Box::new(|f| {
@@ -372,14 +548,14 @@ mod tests {
                     f.unpushed = Some(4);
                     f.content_merged = Some(true)
                 }),
-                Verdict::MergedIdle,
+                Verdict::Review,
             ),
             (
                 Box::new(|f| {
                     f.unpushed = None;
                     f.content_merged = Some(true)
                 }),
-                Verdict::MergedIdle,
+                Verdict::Review,
             ),
             (
                 Box::new(|f| {
@@ -411,7 +587,7 @@ mod tests {
                     f.content_merged = Some(true);
                     f.in_use = None
                 }),
-                Verdict::Unknown,
+                Verdict::Review,
             ),
             (
                 Box::new(|f| {
@@ -463,7 +639,7 @@ mod tests {
                     f.content_merged = Some(false);
                     f.pr_merged_at_tip = Some(9)
                 }),
-                Verdict::MergedIdle,
+                Verdict::Review,
             ),
             (
                 Box::new(|f| {
@@ -473,13 +649,13 @@ mod tests {
                 }),
                 Verdict::HasWork,
             ),
-            // Ancestry-merged with commits on no remote (local default branch): merged-idle.
+            // Ancestry-merged with commits on no remote (local default branch): review.
             (
                 Box::new(|f| {
                     f.unpushed = Some(2);
                     f.merged = Some(true)
                 }),
-                Verdict::MergedIdle,
+                Verdict::Review,
             ),
             (
                 Box::new(|f| {
@@ -504,6 +680,22 @@ mod tests {
     }
 
     #[test]
+    fn merge_basis_order() {
+        let mut f = clean();
+        assert_eq!(merge_basis(&f), None);
+        f.pr_merged_at_tip = Some(7);
+        assert_eq!(merge_basis(&f), Some(MergeBasis::Pr));
+        f.content_merged = Some(true);
+        assert_eq!(merge_basis(&f), Some(MergeBasis::Content));
+        f.merged = Some(true);
+        assert_eq!(merge_basis(&f), Some(MergeBasis::Ancestor));
+        assert_eq!(
+            serde_json::to_value(MergeBasis::Ancestor).unwrap(),
+            "ancestor"
+        );
+    }
+
+    #[test]
     fn reasons_list_facts() {
         let mut f = clean();
         f.merged = Some(true);
@@ -520,12 +712,32 @@ mod tests {
         f.content_merged = Some(true);
         f.unpushed = Some(3);
         let (v, r) = decide(&f);
-        assert_eq!(v, Verdict::MergedIdle);
+        assert_eq!(v, Verdict::Review);
         assert!(r
             .iter()
             .any(|s| s.contains("3 commit(s) on no remote, but their changes are in origin/main")));
         assert!(
             r.iter().any(|s| s.contains("squash or rebase merge")),
+            "{r:?}"
+        );
+
+        let mut f = clean();
+        f.merged = Some(true);
+        f.scheduled = vec!["launchd job com.example.recap (~/Library/LaunchAgents/r.plist)".into()];
+        let (v, r) = decide(&f);
+        assert_eq!(v, Verdict::Review);
+        assert!(r.iter().any(|s| s.contains("com.example.recap")), "{r:?}");
+
+        let mut f = clean();
+        f.merged = Some(true);
+        f.on_default_branch = true;
+        let (v, r) = decide(&f);
+        assert_eq!(v, Verdict::DefaultBranch);
+        assert!(
+            r.iter().any(
+                |s| s.contains("checkout of the default branch (origin/main)")
+                    && s.contains("kept on purpose")
+            ),
             "{r:?}"
         );
     }
