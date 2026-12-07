@@ -44,6 +44,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var staleDays = 7
     public var checkPullRequests = false
     public var worktreeRescan: WorktreeRescan = .never
+    /// Optional so settings saved before it existed still decode; nil follows worktree
+    /// detection (history exists so worktrees can become ready).
+    public var recordHistory: Bool?
     public var cliOverride: String?
     public var alertsEnabled = false
     public var swapAlert = true
@@ -91,6 +94,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         result.swappedAutomatic = swappedAutomatic
         return result
     }
+
+    /// Record a process history sample about every minute: as set by the user, otherwise
+    /// only while worktree detection is on.
+    public func recordsHistory(worktreesEnabled: Bool) -> Bool { recordHistory ?? worktreesEnabled }
 
     public var usesAutomaticSwap: Bool { swapAutomatic ?? (swapGB == nil) }
     public func swapLimitGB(ram: UInt64) -> Double {

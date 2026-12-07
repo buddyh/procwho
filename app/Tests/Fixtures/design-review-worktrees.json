@@ -7,7 +7,7 @@
   "worktrees_found": 7,
   "totals": [
     {
-      "verdict": "merged-idle",
+      "verdict": "ready",
       "count": 1,
       "size_bytes": 6442450944,
       "size_unknown": 0
@@ -54,7 +54,7 @@
       "size_measured_unix": 1794758400, "path": "/Users/user/worktrees/merged-idle", "discovered_via": "root",
       "repo": "procwho",
       "branch": "review/merged-idle",
-      "verdict": "merged-idle",
+      "verdict": "ready",
       "size_bytes": 6442450944,
       "idle_secs": 7200,
       "exists": true,

@@ -132,7 +132,11 @@ System-wide disk space used to hold memory pages outside RAM. macOS allocates mo
 
 ### Reclaimable (`reclaimable`)
 
-Up to the measured disk use of merged, idle worktrees. APFS clones share blocks, so removal can free less; unmeasured sizes are excluded.
+Up to the measured disk use of ready worktrees. APFS clones share blocks, so removal can free less; unmeasured sizes are excluded.
+
+### Blocker (`blocker`)
+
+A readiness check that failed or could not be confirmed. Any blocker keeps a merged worktree in review instead of ready. Unknown, unchecked and stale facts are blockers too: procwho does not treat "could not tell" as "nothing there". Each check has evidence and a read-only command to verify it (see [WORKTREES.md](WORKTREES.md#readiness-checks)).
 
 ### PID (`pid`)
 
@@ -258,13 +262,25 @@ The owner comes from local configuration. Verify the declaration against the pro
 
 ## Worktree verdicts
 
-### Merged, idle (`verdict:merged-idle`)
+### Default branch (`verdict:default-branch`)
 
-The branch’s changes are in the default branch, no unsaved work was found, and no observed process uses the folder. Merge facts can be as old as the last fetch; this is not a deletion instruction.
+The worktree is a clean checkout of the repository's default branch, such as local `main` tracking `origin/main`. It counts as merged trivially, but such checkouts are usually kept on purpose, so it is not reported as a merged leftover.
+
+### Ready (`verdict:ready`)
+
+The branch’s changes are in the default branch, the worktree is clean and unlocked, and every readiness check passed: no live process, no process in the recorded history, no scheduled job, no recent writes after git last touched it, no recent agent session, no stash, no branch built on it, no nested repository, no ignored data git cannot rebuild, and a recent fetch. It is still a review label, not a deletion instruction.
+
+### Needs review (`verdict:review`)
+
+Merged and clean, but at least one readiness check failed or could not be confirmed. The blockers list says which; read their evidence before removing anything.
 
 ### Merged, locked (`verdict:merged-locked`)
 
-The worktree meets the merged, idle checks but Git has locked it. The lock can reflect a reason to keep it; read its evidence.
+Merged and clean, but Git has locked the worktree. The lock can reflect a reason to keep it; read its evidence.
+
+### Scheduled (`verdict:scheduled`)
+
+A launchd job, a crontab line or a configured keep provider mentions this worktree or a path inside it. No process may be running there now, but a scheduled job uses it; the reason names the job. A merged, clean worktree that a job uses is labelled review instead, with the job as its blocker.
 
 ### Has unsaved work (`verdict:has-work`)
 

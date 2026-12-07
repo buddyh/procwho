@@ -30,7 +30,7 @@
    "size_unknown": 81
   },
   {
-   "verdict": "merged-idle",
+   "verdict": "ready",
    "count": 117,
    "size_bytes": 0,
    "rebuildable_bytes": 0,
@@ -241,7 +241,7 @@
    "in_use_procs": 0,
    "in_use_workloads": [],
    "git_ms": 94,
-   "verdict": "merged-idle",
+   "verdict": "ready",
    "flags": [],
    "reasons": [
     "no live process has its cwd here",

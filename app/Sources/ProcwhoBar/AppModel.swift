@@ -109,6 +109,9 @@ final class AppModel {
     func switchTab(_ next: Tab) {
         select(nil)
         tab = next
+        // Pick up a config.json edit that turned worktree detection on or off. Reading the
+        // config runs no git and takes a few milliseconds.
+        if next == .worktrees { reloadConfiguration() }
     }
 
     var warningText: String? {
@@ -156,7 +159,7 @@ final class AppModel {
     var folderSuggestionsProbing = false
 
     func loadFolderSuggestions() async {
-        guard !snapshotMode, let client else { return }
+        guard !snapshotMode, worktreesEnabled == true, let client else { return }
         let generation = binaryGeneration
         folderSuggestions = nil
         folderSuggestionError = nil
@@ -178,6 +181,16 @@ final class AppModel {
     func chooseProjectFolders() { showingProjectFolders = true }
 
     // Worktrees.
+    /// From `procwho config`: nil until read, true only when config.json sets
+    /// "worktrees_enabled": true. Nothing scans git unless it is true.
+    var worktreesEnabled: Bool?
+    private(set) var configFilePath: String?
+    var configFileDisplayPath: String {
+        let path = configFilePath ?? NSHomeDirectory() + "/.config/procwho/config.json"
+        return snapshotMode ? path : path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+    }
+    /// The history sampler follows worktree detection unless the user set it explicitly.
+    var recordsHistory: Bool { settings.value.recordsHistory(worktreesEnabled: worktreesEnabled == true) }
     private(set) var worktrees: WorktreesDoc?
     private(set) var worktreesError: String?
     private(set) var worktreesAt: Date?
@@ -187,6 +200,8 @@ final class AppModel {
     @ObservationIgnored private var statusTask: Task<Void, Never>?
     @ObservationIgnored private var whyTask: Task<Void, Never>?
     @ObservationIgnored private var worktreesTask: Task<Void, Never>?
+    @ObservationIgnored private var samplerTask: Task<Void, Never>?
+    @ObservationIgnored private var lastSample: Date?
     @ObservationIgnored private var lastAttempt: Date?
     @ObservationIgnored private var screensAsleep = false
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
@@ -214,6 +229,7 @@ final class AppModel {
         if old.openRefresh != new.openRefresh || old.backgroundRefresh != new.backgroundRefresh || old.cliOverride != new.cliOverride {
             restartLoop()
         }
+        if old.recordHistory != new.recordHistory || old.cliOverride != new.cliOverride { restartSampler() }
         if old.worktreeArguments != new.worktreeArguments || old.worktreeRescan != new.worktreeRescan || old.cliOverride != new.cliOverride {
             if new.worktreeFoldersChosen == true { refreshWorktrees() }
         }
@@ -228,28 +244,44 @@ final class AppModel {
         if snapshotMode {
             binaryPath = "/Applications/Procwho.app/Contents/Resources/procwho"
             binarySource = "Bundled CLI"
+            worktreesEnabled = true
+            configFilePath = "~/.config/procwho/config.json"
             return
         }
         let candidates = settings.value.cliOverride.map { [$0] } ?? BinaryLocator.defaultCandidates()
         triedPaths = candidates
         binaryPath = BinaryLocator.locate(candidates) { FileManager.default.isExecutableFile(atPath: $0) }
         client = binaryPath.map(ProcwhoClient.init(binary:))
-        configurationTask?.cancel()
         configuredFolders = nil
-        let generation = binaryGeneration
-        if let client {
-            configurationTask = Task { [weak self] in
-                guard let data = try? await client.runner.run(["config"], key: "config", timeout: 5),
-                      let config = try? ProcwhoJSON.decode(WorktreeSearchConfiguration.self, from: data),
-                      let self, generation == binaryGeneration else { return }
-                automaticFolders = config.worktreeScan.containers.map(\.path)
-                configuredFolders = config.folders(roots: settings.value.searchRoots)
-            }
-        }
+        reloadConfiguration()
         if settings.value.cliOverride != nil { binarySource = "User override" }
         else if binaryPath == ProcessInfo.processInfo.environment["PROCWHO_BIN"] { binarySource = "PROCWHO_BIN environment" }
         else if binaryPath == Bundle.main.resourceURL?.appendingPathComponent("procwho").path { binarySource = "Bundled CLI" }
         else { binarySource = binaryPath == nil ? "Not found" : "Local installation or development checkout" }
+    }
+
+    /// Reads `procwho config`: worktree detection and the folders it would search. Runs no
+    /// git. Turning detection on or off in config.json takes effect on the next read.
+    func reloadConfiguration() {
+        guard !snapshotMode else { return }
+        configurationTask?.cancel()
+        guard let client else { worktreesEnabled = false; restartSampler(); return }
+        let generation = binaryGeneration
+        configurationTask = Task { [weak self] in
+            let data = try? await client.runner.run(["config"], key: "config", timeout: 5)
+            guard let self, generation == binaryGeneration, !Task.isCancelled else { return }
+            let config = data.flatMap { try? ProcwhoJSON.decode(WorktreeSearchConfiguration.self, from: $0) }
+            let enabled = config?.worktreesEnabled ?? false
+            configFilePath = config?.configFile
+            if let config {
+                automaticFolders = config.worktreeScan.containers.map(\.path)
+                configuredFolders = config.folders(roots: settings.value.searchRoots)
+            }
+            guard enabled != worktreesEnabled else { return }
+            worktreesEnabled = enabled
+            if !enabled { worktreesTask?.cancel() }
+            restartSampler()
+        }
     }
 
     func resetSettings() {
@@ -301,11 +333,14 @@ final class AppModel {
             UNUserNotificationCenter.current().delegate = notificationDelegate
         }
         restartLoop()
+        restartSampler()
     }
 
     /// Cancels everything; cancelling a task terminates the CLI child it is waiting on.
     func stop() {
         loopTask?.cancel()
+        samplerTask?.cancel()
+        samplerTask = nil
         statusTask?.cancel()
         whyTask?.cancel()
         worktreesTask?.cancel()
@@ -332,12 +367,55 @@ final class AppModel {
         pauseReason = currentPauseReason()
         if pauseReason != nil { return Self.closedInterval }
         let rescan = Double(settings.value.worktreeRescan.rawValue)
-        if settings.value.worktreeFoldersChosen == true, rescan > 0, worktreesAttempt.map({ Date().timeIntervalSince($0) >= rescan }) ?? true { refreshWorktrees() }
+        if worktreesEnabled == true, settings.value.worktreeFoldersChosen == true, rescan > 0, worktreesAttempt.map({ Date().timeIntervalSince($0) >= rescan }) ?? true { refreshWorktrees() }
         if interval == 0 { return Self.closedInterval }
         let due = lastAttempt.map { Date().timeIntervalSince($0) >= interval - 0.5 } ?? true
         if due { await refreshStatus() }
         let since = lastAttempt.map { Date().timeIntervalSince($0) } ?? 0
         return max(1, min(interval - since, 60))
+    }
+
+    // MARK: history
+
+    /// Records a process history sample about every minute while the app runs, so worktree
+    /// readiness has a day of history. Runs only after `start()`, never in snapshot mode.
+    private func restartSampler() {
+        samplerTask?.cancel()
+        samplerTask = nil
+        guard !snapshotMode, loopTask != nil, recordsHistory, let client else { return }
+        samplerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                let wait = await self.sampleTick(client)
+                try? await Task.sleep(for: .seconds(wait))
+            }
+        }
+    }
+
+    /// One sampler step. The step awaits its sample, so samples never overlap; the client also
+    /// skips a sample while a status refresh or worktree scan is taking its own snapshot.
+    private func sampleTick(_ client: ProcwhoClient) async -> Double {
+        let now = Date()
+        guard HistorySampling.isDue(enabled: recordsHistory, lastAttempt: lastSample, now: now,
+                                    batteryPercent: Self.batteryPercentWhenDischarging()) else {
+            return HistorySampling.wait(lastAttempt: lastSample, now: now)
+        }
+        let previous = lastSample
+        lastSample = now
+        do {
+            let result = try await client.sample()
+            log.debug("history sample \(result.rawValue, privacy: .public) secs=\(Date().timeIntervalSince(now), privacy: .public)")
+            if result == .skipped {
+                // Nothing was recorded: stay due and try again soon.
+                lastSample = previous
+                return HistorySampling.skipRetry
+            }
+        } catch CLIError.cancelled {
+            log.notice("history sample cancelled")
+        } catch {
+            log.error("history sample failed: \(String(describing: error), privacy: .public)")
+        }
+        return HistorySampling.wait(lastAttempt: lastSample, now: Date())
     }
 
     private func currentPauseReason() -> String? {
@@ -517,7 +595,8 @@ final class AppModel {
     }
 
     func refreshWorktrees() {
-        guard !snapshotMode, let client else { return }
+        // No git work at all unless config.json turned worktree detection on.
+        guard !snapshotMode, worktreesEnabled == true, let client else { return }
         guard settings.value.worktreeFoldersChosen == true else { chooseProjectFolders(); return }
         if worktreesScanning { pendingWorktreeRefresh = true; return }
         worktreesScanning = true

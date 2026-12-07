@@ -5,6 +5,65 @@ All notable changes to this project are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [0.2.0] - 2026-11-23
+
+### Changed
+
+- Worktree detection is off by default. Set `"worktrees_enabled": true` in
+  `~/.config/procwho/config.json` to turn it on. While it is off, `procwho worktrees` exits 2
+  without running git (`--forget-known` still works), the MCP tools `procwho_worktrees` and
+  `procwho_worktree_check` return an error naming the key, and the menu bar app runs no
+  worktree scans. `procwho config` shows the value.
+- The menu bar app's Record process history follows worktree detection unless you set it.
+
+### Added
+
+- Worktree removal readiness. A merged, clean worktree is now `ready` only when every check
+  passes, and `review` otherwise; this replaces `merged-idle`. Checks: verdict, merged,
+  clean, unpushed, fetch age (`--fetch-days`, config `fetch_max_days`, default 7), live
+  use, last seen in procwho's process history, scheduled jobs, recent writes after git last
+  touched the worktree, recent Claude Code / Codex sessions, stashes on the branch, branches
+  built on top, nested repositories, ignored data, and with `--pr` an open PR. Unknown,
+  unchecked or stale facts are blockers. JSON adds `ready`, `blockers[]`, `checks[]` (each
+  with evidence and a read-only `verify` command), `tree_facts` and `readiness`; schema 4.
+- The worktree table ends with "N ready (size), M need review" and the top blockers,
+  instead of how much removing every merged worktree could free.
+- `procwho worktrees --check PATH` prints one worktree's full checklist.
+- MCP tool `procwho_worktree_check(paths)`; the server instructions say to call it before
+  recommending any removal.
+- The process history stores each workload's working directories (72 hours).
+- The menu bar app records a process history sample about every 60 s while worktree
+  detection is on, never at the same time as another process snapshot, so worktrees can
+  become ready. Settings > Worktrees > Record process history overrides it.
+- `procwho watch --install` writes and loads a user LaunchAgent
+  (`~/Library/LaunchAgents/dev.procwho.sample.plist`) that runs `procwho sample` every 60 s;
+  `procwho watch --uninstall` unloads it and removes that plist. Both refuse to touch a plist
+  procwho did not write.
+- Optional `keep_providers` in the config: commands that print `[{label, paths}]` for
+  schedulers procwho cannot read, run in the label-provider sandbox.
+- Worktree verdict `scheduled`: a launchd job plist or crontab line mentions the worktree
+  (after `in-use`). The reason names the job label or crontab line; JSON adds
+  `scheduled_by`. `--no-schedules` skips the check.
+- Worktree verdict `default-branch` for checkouts of the repo's default branch (after
+  `has-work`), so they no longer show as `merged-idle`.
+- `ignored-data` flag on merged-idle, merged-locked and stale worktrees that hold gitignored
+  files git cannot rebuild, with sizes in the row and `ignored_data` paths in JSON and MCP.
+- Per-worktree `merge_basis` (`ancestor`, `content`, `pr`), `fetched_at` and
+  `fetch_age_secs`; rows show the basis and a fetch age older than 24 hours.
+
+### Fixed
+
+- With `--pr`, a PR merged at the worktree's tip into a branch other than the default (a
+  release branch, say) no longer counts as merged. `pr_merged` adds `base_ref` and
+  `into_default`.
+
+### Changed
+
+- `.pytest_cache`, `.mypy_cache`, `.ruff_cache`, `.tox`, `.gradle` and `*.egg-info` count
+  as rebuildable.
+
 ## [0.1.0] - 2026-11-16
 
 ### Added
@@ -60,4 +119,6 @@ Versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Optional configuration for scan roots, label providers, and additional agent rules.
 - MIT licence, contribution guidance, CI, and local release packaging scripts.
 
+[Unreleased]: https://github.com/buddyh/procwho/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/buddyh/procwho/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/buddyh/procwho/releases/tag/v0.1.0

@@ -98,7 +98,8 @@ enum Theme {
 
     static func verdictColor(_ verdict: String, contrast: Bool = false) -> Color {
         switch verdict {
-        case "merged-idle": color(.agents)
+        case "ready": color(.agents)
+        case "review": color(.unknown)
         case "in-use": color(.services)
         case "has-work": color(.leftovers)
         case "stale": color(.simulators)

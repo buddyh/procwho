@@ -505,7 +505,7 @@ const GIT_FILE_MAX: u64 = 4096;
 
 /// First `max` bytes of a regular file, or `None` for anything else. Opened with `O_NONBLOCK`
 /// so a FIFO or device planted at the path cannot block the read.
-pub(crate) fn read_head_bytes(path: &Path, max: u64) -> Option<Vec<u8>> {
+pub fn read_head_bytes(path: &Path, max: u64) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let f = std::fs::OpenOptions::new()

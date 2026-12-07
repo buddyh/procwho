@@ -62,6 +62,37 @@ pub fn canon(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// Canonical form of a path that may not exist yet (a log a job will write, a deleted
+/// session cwd): the deepest existing ancestor resolved, the rest appended as written.
+///
+/// ```
+/// use procwho_wt::discover::canon_lenient;
+/// use std::path::Path;
+/// let real = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+/// let p = std::env::temp_dir().join("procwho-no-such-dir/x.log");
+/// assert_eq!(canon_lenient(&p), real.join("procwho-no-such-dir/x.log"));
+/// ```
+pub fn canon_lenient(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return c;
+    }
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut cur = p;
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            rest.push(name);
+        }
+        if let Ok(mut c) = std::fs::canonicalize(parent) {
+            for n in rest.iter().rev() {
+                c.push(n);
+            }
+            return c;
+        }
+        cur = parent;
+    }
+    p.to_path_buf()
+}
+
 /// The common git dir for a linked worktree's gitdir: read `<gitdir>/commondir`, or fall back
 /// to the `<common>/worktrees/<name>` layout. Only returns a directory that exists.
 pub fn common_dir_of(gitdir: &Path) -> Option<PathBuf> {

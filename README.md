@@ -1,8 +1,8 @@
 # procwho
 
-See which work owns each macOS process. Inventory git worktrees discovered in chosen
-folders, agent worktree folders, repositories with running agent sessions, and remembered
-repositories.
+See which work owns each macOS process. Optionally, inventory git worktrees discovered in
+chosen folders, agent worktree folders, repositories with running agent sessions, and
+remembered repositories. Worktree detection is off until you turn it on.
 
 ![Procwho menu bar overview](app/docs/screenshots/overview-dark.png)
 
@@ -38,9 +38,9 @@ Unzip the app and drag `Procwho.app` to Applications. For the CLI, download the
 archive and checksum file into the same folder, then run:
 
 ```sh
-shasum -a 256 procwho-0.1.0-macos-universal.tar.gz
+shasum -a 256 procwho-0.2.0-macos-universal.tar.gz
 # Compare with the matching line in SHA256SUMS.
-tar -xzf procwho-0.1.0-macos-universal.tar.gz
+tar -xzf procwho-0.2.0-macos-universal.tar.gz
 mkdir -p ~/.local/bin
 install -m 755 procwho ~/.local/bin/procwho
 export PATH="$HOME/.local/bin:$PATH"
@@ -70,7 +70,8 @@ make install-app # optional app copy to /Applications; no sudo
 ```
 
 `make uninstall` removes the installed CLI. Remove the app manually. Local history
-and configuration are retained. No installer creates a launch agent.
+and configuration are retained. No installer creates a launch agent; only
+`procwho watch --install` does, when you run it.
 
 </details>
 
@@ -95,7 +96,6 @@ procwho findings               # review possible leftovers and unusual usage
 procwho unknown -n 10          # inspect weak or missing ownership evidence
 procwho tree "$$"              # process ancestry for this shell's workload
 procwho status --json          # structured data for scripts
-procwho worktrees --no-size    # git state and live use, without a disk scan
 procwho --help
 ```
 
@@ -161,9 +161,24 @@ ownership and worktrees through bounded, redacted tool output. See
 
 ## Worktrees
 
+Worktree detection is off by default. Until you turn it on, procwho runs no git, the
+worktree commands and MCP tools only say how to turn it on, and the menu bar app does
+not record process history unless you ask it to. To turn it on, add this key to
+`~/.config/procwho/config.json` (create the file if it does not exist; `PROCWHO_CONFIG`
+names another file):
+
+```json
+{"worktrees_enabled": true}
+```
+
+Remove the key, or set it to `false`, to turn detection off again. `procwho config`
+shows the value in use.
+
 ```sh
 procwho wt --root ~/code
-procwho wt --verdict merged-idle -n 100
+procwho wt --verdict ready -n 100
+procwho wt --verdict review
+procwho wt --check ~/code/wt/feature-x
 procwho wt --all --no-size
 procwho wt --json > worktrees.json
 ```
@@ -179,15 +194,44 @@ its own state for later scans. `worktrees --forget-known` clears that memory.
 See [discovery and automatic containers](docs/WORKTREES.md).
 
 The inventory combines git status, merge evidence, disk estimates, and process cwd
-use. Labels such as `in-use`, `has-work`, and `merged-idle` include reasons. They
+use. Labels such as `in-use`, `has-work`, `ready` and `review` include reasons. They
 are review labels, not deletion instructions. Git facts are only as fresh as the
 repository's last fetch; procwho never fetches. APFS clone sharing means summed
 sizes can exceed the space that removal would recover.
 
+A merged, clean worktree is `ready` only when every readiness check passes, and
+`review` otherwise. A wrong "ready" loses someone's work; a missed cleanup only
+costs disk space, so anything procwho could not confirm counts against it. The
+checks look for:
+
+- a live process with its cwd there, or one procwho's history saw there
+  (without a day of history nothing is ready; see below);
+- a launchd job, crontab line or [keep provider](docs/CONFIGURATION.md#keep-providers)
+  that names a path in it;
+- files written recently after git last touched it (a job writing logs, say);
+- a recent Claude Code or Codex session that ran there;
+- a stash on its branch, an unmerged branch built on top of it, a nested repo,
+  gitignored data git cannot rebuild (`.env`, `*.db`, `data/`, logs), a fetch
+  older than a week, and with `--pr` an open PR.
+
+The table ends with "N ready (size), M need review" and the most common blockers.
+`--json` lists every check with its evidence and a read-only command to verify it;
+procwho never prints delete commands. The default-branch checkout is its own
+`default-branch` label. See [readiness checks](docs/WORKTREES.md#readiness-checks).
+
+The `last-seen` check needs process history that spans a day, with no gap over an
+hour. While worktree detection is on, the menu bar app records a sample every minute
+(Settings > Worktrees > Record process history follows detection unless you set it).
+Without the app,
+`procwho watch --install` writes a user LaunchAgent,
+`~/Library/LaunchAgents/dev.procwho.sample.plist`, that runs `procwho sample` every
+60 seconds, and loads it with `launchctl`. `procwho watch --uninstall` unloads it and
+removes that plist. Neither touches a plist that procwho did not write.
+
 ![Git worktree inventory](app/docs/screenshots/worktrees-dark.png)
 
 `procwho wt --pr` is an explicit network exception: it asks the installed `gh`
-CLI for merged PR metadata. It sends the repository's remote owner/name. Leave it
+CLI for merged and open PR metadata. It sends the repository's remote owner/name. Leave it
 off for local-only inspection.
 
 ## Supported agents
@@ -212,7 +256,8 @@ mode guards, sources, confidence and verification limits.
 
 procwho does not stop, signal, restart, or delete observed processes, services,
 repositories, or worktrees. It can write its own bounded history, caches, and isolated
-temporary git objects. An explicit export writes to the requested destination. It has no cleanup command.
+temporary git objects. An explicit export writes to the requested destination.
+`procwho watch --install` writes one LaunchAgent plist and `--uninstall` removes it. It has no cleanup command.
 
 Secrets in argv and untrusted labels are redacted before display or storage. procwho does not
 dump environments or read conversation transcripts. A small allowlist of

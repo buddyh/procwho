@@ -1,6 +1,6 @@
 //! Text table for a [`Report`].
 
-use crate::{tilde, Report, Verdict, Worktree};
+use crate::{tilde, MergeBasis, Report, Verdict, Worktree};
 use std::fmt::Write;
 
 /// Bytes as `812M`, `1.5G`, `12K`; `-` when unknown.
@@ -52,6 +52,9 @@ fn cut(s: &str, n: usize) -> String {
     }
 }
 
+/// Rows say how old the last fetch is once it is older than this.
+const FETCH_OLD_SECS: i64 = 86400;
+
 /// One-line summary of why a worktree has its verdict.
 fn summary(w: &Worktree) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -61,6 +64,22 @@ fn summary(w: &Worktree) -> String {
             w.in_use_procs.unwrap_or(0),
             w.in_use_workloads.join(", ")
         )),
+        Verdict::Scheduled => {
+            let mut labels: Vec<String> = w
+                .scheduled_by
+                .iter()
+                .take(2)
+                .map(|j| match j.source {
+                    crate::schedule::Source::Launchd => format!("launchd {}", j.label),
+                    crate::schedule::Source::Cron => format!("cron `{}`", j.label),
+                    crate::schedule::Source::Provider => format!("keep provider {}", j.label),
+                })
+                .collect();
+            if w.scheduled_by.len() > 2 {
+                labels.push(format!("+{} more", w.scheduled_by.len() - 2));
+            }
+            parts.push(format!("scheduled: {}", labels.join(", ")));
+        }
         Verdict::HasWork => {
             for (n, what) in [
                 (w.tracked_changes, "changed"),
@@ -72,18 +91,37 @@ fn summary(w: &Worktree) -> String {
                 }
             }
         }
-        Verdict::MergedIdle | Verdict::MergedLocked => {
-            let how = if w.merged == Some(true) {
-                "merged"
-            } else {
-                "squash/rebase-merged"
+        Verdict::DefaultBranch => parts.push(format!(
+            "checkout of default branch {}, usually kept on purpose",
+            w.default_branch.as_deref().unwrap_or("?")
+        )),
+        Verdict::Ready | Verdict::Review | Verdict::MergedLocked => {
+            let basis = match w.merge_basis {
+                Some(MergeBasis::Ancestor) => "ancestor".to_string(),
+                Some(MergeBasis::Content) => "content, squash/rebase".to_string(),
+                Some(MergeBasis::Pr) => format!(
+                    "pr #{}",
+                    w.pr_merged.as_ref().map(|p| p.number).unwrap_or_default()
+                ),
+                None => "?".to_string(),
             };
             parts.push(format!(
-                "{how} into {}",
+                "merged into {} (basis: {basis})",
                 w.default_branch.as_deref().unwrap_or("default")
             ));
             if let Some(n) = w.unpushed_commits.filter(|n| *n > 0) {
                 parts.push(format!("{n} unpushed, content in it"));
+            }
+            if w.verdict == Verdict::Ready {
+                parts.push("every check passed".into());
+            } else if !w.blockers.is_empty() {
+                let first = w
+                    .checks
+                    .iter()
+                    .find(|c| c.status != crate::readiness::Status::Pass)
+                    .map(|c| format!(" ({})", cut(&c.evidence, 90)))
+                    .unwrap_or_default();
+                parts.push(format!("blocked: {}{first}", w.blockers.join(", ")));
             }
         }
         Verdict::Stale => parts.push(format!(
@@ -108,7 +146,18 @@ fn summary(w: &Worktree) -> String {
         }
     }
     if !w.flags.is_empty() {
-        parts.push(format!("[{}]", w.flags.join(", ")));
+        let flags: Vec<String> = w
+            .flags
+            .iter()
+            .map(|f| match (&w.ignored_data, *f) {
+                (Some(i), "ignored-data") => format!("ignored-data {}", fmt_bytes(Some(i.bytes))),
+                _ => f.to_string(),
+            })
+            .collect();
+        parts.push(format!("[{}]", flags.join(", ")));
+    }
+    if let Some(a) = w.fetch_age_secs.filter(|a| *a > FETCH_OLD_SECS) {
+        parts.push(format!("fetched {} ago", fmt_age(a)));
     }
     if w.size_cached {
         parts.push(format!(
@@ -145,7 +194,7 @@ pub fn render(report: &Report, limit: usize) -> String {
         .clamp(4, 24);
     let _ = writeln!(
         o,
-        "{:>6} {:>7} {:>4}  {:<13} {:<rw$} Branch",
+        "{:>6} {:>7} {:>4}  {:<14} {:<rw$} Branch",
         "Size", "Rebuild", "Age", "Verdict", "Repo"
     );
     for w in report.worktrees.iter().take(shown) {
@@ -156,7 +205,7 @@ pub fn render(report: &Report, limit: usize) -> String {
         };
         let _ = writeln!(
             o,
-            "{:>6} {:>7} {:>4}  {:<13} {:<rw$} {}",
+            "{:>6} {:>7} {:>4}  {:<14} {:<rw$} {}",
             fmt_bytes(w.size_bytes),
             fmt_bytes(w.rebuildable_bytes),
             w.idle_secs.map(fmt_age).unwrap_or_else(|| "?".into()),
@@ -186,14 +235,14 @@ pub fn render(report: &Report, limit: usize) -> String {
 
     let _ = writeln!(
         o,
-        "\n{:<13} {:>5} {:>8} {:>8}",
+        "\n{:<14} {:>5} {:>8} {:>8}",
         "Verdict", "Count", "Size", "Rebuild"
     );
     let (mut c, mut s, mut r, mut u) = (0, 0u64, 0u64, 0);
     for t in &report.totals {
         let _ = writeln!(
             o,
-            "{:<13} {:>5} {:>8} {:>8}{}",
+            "{:<14} {:>5} {:>8} {:>8}{}",
             t.verdict.as_str(),
             t.count,
             fmt_bytes((t.size_unknown < t.count).then_some(t.size_bytes)),
@@ -211,7 +260,7 @@ pub fn render(report: &Report, limit: usize) -> String {
     }
     let _ = writeln!(
         o,
-        "{:<13} {:>5} {:>8} {:>8}{}",
+        "{:<14} {:>5} {:>8} {:>8}{}",
         "Total",
         c,
         fmt_bytes((u < c).then_some(s)),
@@ -222,21 +271,57 @@ pub fn render(report: &Report, limit: usize) -> String {
             String::new()
         }
     );
-    if let Some(t) = report
-        .totals
-        .iter()
-        .find(|t| t.verdict == Verdict::MergedIdle && t.size_unknown < t.count)
-    {
+    let rd = &report.readiness;
+    if rd.ready + rd.review > 0 {
         let _ = writeln!(
             o,
-            "\nRemoving all merged-idle worktrees could free up to {}, including {} in rebuildable caches{}.",
-            fmt_bytes(Some(t.size_bytes)),
-            fmt_bytes(Some(t.rebuildable_bytes)),
-            if t.size_unknown > 0 { format!(", plus {} unsized", t.size_unknown) } else { String::new() }
+            "\n{} ready ({}{}), {} need review.",
+            rd.ready,
+            fmt_bytes(Some(rd.ready_bytes)),
+            if rd.ready_unsized > 0 {
+                format!(", plus {} unsized", rd.ready_unsized)
+            } else {
+                String::new()
+            },
+            rd.review
         );
         let _ = writeln!(
             o,
-            "  This is the sum of allocated blocks; APFS clones can reduce the space freed."
+            "  Ready means merged, clean, idle and every readiness check passed; --json lists each check with a read-only command to verify it."
+        );
+        if !rd.top_blockers.is_empty() {
+            let top: Vec<String> = rd
+                .top_blockers
+                .iter()
+                .take(6)
+                .map(|(id, n)| format!("{id} {n}"))
+                .collect();
+            let _ = writeln!(o, "  Blockers: {}", top.join(", "));
+        }
+        if rd.ready > 0 {
+            let _ = writeln!(
+                o,
+                "  Sizes are allocated blocks; APFS clones can reduce the space removal frees."
+            );
+        }
+    }
+    let (n, b) = report
+        .totals
+        .iter()
+        .filter(|t| {
+            matches!(
+                t.verdict,
+                Verdict::Ready | Verdict::Review | Verdict::MergedLocked
+            )
+        })
+        .fold((0, 0), |(n, b), t| {
+            (n + t.ignored_data_worktrees, b + t.ignored_data_bytes)
+        });
+    if n > 0 {
+        let _ = writeln!(
+            o,
+            "\n{n} merged worktree(s) hold {} of gitignored files git cannot rebuild (.env, data, logs, ...); see [ignored-data].",
+            fmt_bytes(Some(b))
         );
     }
     if !report.notes.is_empty() {

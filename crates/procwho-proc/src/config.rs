@@ -30,7 +30,19 @@ pub struct Settings {
     pub label_providers: Vec<LabelProvider>,
     #[serde(default)]
     pub extra_agents: Vec<AgentRule>,
+    /// Commands that print `[{label, paths}]`: schedulers of the user's own whose paths keep
+    /// a worktree out of `ready`. Off unless configured.
+    #[serde(default)]
+    pub keep_providers: Vec<LabelProvider>,
+    /// A merged worktree whose repo was last fetched longer ago than this is not `ready`.
+    pub fetch_max_days: Option<u32>,
+    /// Worktree detection (`procwho worktrees`, the MCP worktree tools and the app's
+    /// Worktrees tab). Off unless set to true.
+    pub worktrees_enabled: Option<bool>,
 }
+
+/// Shown wherever worktree detection is needed but `worktrees_enabled` is not true.
+pub const WORKTREES_OFF: &str = "worktree detection is off. Turn it on with \"worktrees_enabled\": true in ~/.config/procwho/config.json (or the file PROCWHO_CONFIG names), then run this again.";
 
 /// Resolved file values, their origin, and nonfatal configuration diagnostics.
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +101,9 @@ impl LoadedConfig {
             "stale_days",
             "label_providers",
             "extra_agents",
+            "keep_providers",
+            "fetch_max_days",
+            "worktrees_enabled",
         ] {
             out.sources.insert(key.into(), "default".into());
         }
@@ -116,7 +131,7 @@ impl LoadedConfig {
                 continue;
             }
             let allowed: &[&str] = match key.as_str() {
-                "label_providers" => &["name", "command", "ttl_seconds"],
+                "label_providers" | "keep_providers" => &["name", "command", "ttl_seconds"],
                 "extra_agents" => &[
                     "name",
                     "executables",
@@ -167,12 +182,10 @@ impl LoadedConfig {
                     .as_ref()
                     .is_some_and(|roots| roots.iter().all(|p| !p.as_os_str().is_empty())),
                 "stale_days" => settings.stale_days.is_some(),
-                "label_providers" => settings.label_providers.iter().all(|p| {
-                    !p.name.trim().is_empty()
-                        && !p.command.is_empty()
-                        && !p.command[0].is_empty()
-                        && p.command.iter().all(|s| !s.contains('\0'))
-                }),
+                "label_providers" => settings.label_providers.iter().all(valid_provider),
+                "keep_providers" => settings.keep_providers.iter().all(valid_provider),
+                "fetch_max_days" => settings.fetch_max_days.is_some(),
+                "worktrees_enabled" => settings.worktrees_enabled.is_some(),
                 "extra_agents" => settings.extra_agents.iter().all(AgentRule::valid_extra),
                 _ => unreachable!(),
             };
@@ -189,6 +202,9 @@ impl LoadedConfig {
                 }
                 "stale_days" => out.values.stale_days = settings.stale_days,
                 "label_providers" => out.values.label_providers = settings.label_providers,
+                "keep_providers" => out.values.keep_providers = settings.keep_providers,
+                "fetch_max_days" => out.values.fetch_max_days = settings.fetch_max_days,
+                "worktrees_enabled" => out.values.worktrees_enabled = settings.worktrees_enabled,
                 "extra_agents" => out.values.extra_agents = settings.extra_agents,
                 _ => unreachable!(),
             }
@@ -201,6 +217,20 @@ impl LoadedConfig {
     }
 }
 
+impl LoadedConfig {
+    /// Worktree detection runs only when the file sets `"worktrees_enabled": true`.
+    pub fn worktrees_enabled(&self) -> bool {
+        self.values.worktrees_enabled == Some(true)
+    }
+}
+
+fn valid_provider(p: &LabelProvider) -> bool {
+    !p.name.trim().is_empty()
+        && !p.command.is_empty()
+        && !p.command[0].is_empty()
+        && p.command.iter().all(|s| !s.contains('\0'))
+}
+
 pub(crate) fn safe(s: &str) -> String {
     let clean: String = s.chars().filter(|c| !c.is_control()).take(4096).collect();
     crate::redact::redact(&clean)
@@ -209,9 +239,12 @@ pub(crate) fn safe(s: &str) -> String {
 /// A complete example printed by `procwho config --example`; never written automatically.
 pub fn example() -> serde_json::Value {
     serde_json::json!({
+        "worktrees_enabled": true,
         "worktree_roots": ["~/code", "~/Projects"],
         "stale_days": 14,
         "label_providers": [{"name": "local labels", "command": ["/Users/user/bin/service-labels"], "ttl_seconds": 600}],
+        "keep_providers": [{"name": "my scheduler", "command": ["/Users/user/bin/scheduled-paths"], "ttl_seconds": 600}],
+        "fetch_max_days": 7,
         "extra_agents": [{"name": "Example Agent", "executable_patterns": ["/example-agent/bin/agent$"], "required_argv": ["--acp"], "role": "host", "host_commands": [], "session_flags": ["--session-id"], "session_id_pattern": "^session-[0-9]+$"}]
     })
 }
@@ -242,6 +275,23 @@ mod tests {
         assert_eq!(parse("{}").values.label_providers.len(), 0);
         assert_eq!(parse("[]").notes.len(), 1);
         assert!(parse(r#"{"stale_days":null}"#).values.stale_days.is_none());
+    }
+
+    #[test]
+    fn worktrees_are_off_unless_set_true() {
+        assert!(!parse("{}").worktrees_enabled());
+        assert!(!parse(r#"{"worktrees_enabled":false}"#).worktrees_enabled());
+        let bad = parse(r#"{"worktrees_enabled":"yes"}"#);
+        assert!(!bad.worktrees_enabled());
+        assert_eq!(
+            bad.notes,
+            vec!["config: invalid worktrees_enabled; using default"]
+        );
+        let on = parse(r#"{"worktrees_enabled":true}"#);
+        assert!(on.worktrees_enabled());
+        assert!(on.sources["worktrees_enabled"].starts_with("config file "));
+        let missing = LoadedConfig::load(Path::new("/nonexistent/procwho.json"), Path::new("/"));
+        assert!(!missing.worktrees_enabled());
     }
 
     #[test]

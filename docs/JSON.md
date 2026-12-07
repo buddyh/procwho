@@ -31,16 +31,35 @@ largest-footprint root process of the workload (`null` if it has none), and
 `procwho why <root_pid>` or `procwho why <key>` resolves to the same workload. Strings that
 come from processes are redacted and stripped of control characters.
 
-## Worktrees (schema v3)
+## Worktrees
 
-JSON (`--json`, `schema_version` 3). Top level: `schema_version`, `generated_at`, `totals[]`
-(per verdict: `count`, `size_bytes`, `rebuildable_bytes`, `size_unknown`), `repos[]`
+JSON (`--json`, `schema_version` 4). Top level: `schema_version`, `generated_at`, `totals[]`
+(per verdict: `count`, `size_bytes`, `rebuildable_bytes`, `ignored_data_bytes`,
+`ignored_data_worktrees`, `size_unknown`), `readiness` (`{ready, ready_bytes,
+ready_unsized, review, top_blockers: [[id, count]]}`; `review` counts `review` and
+`merged-locked`), `repos[]`
 (`default_branch`, `fetched_at`, `github_repo`, `notes`), `worktrees[]`, `notes[]`. Stable
 per-worktree keys: `path`, `repo`, `branch`, `head`, `verdict`, `flags`, `reasons`, `notes`,
 `size_bytes`, `rebuildable_bytes`, `last_activity_unix`, `idle_secs`, `in_use`, `merged`,
-`content_merged`, `pr_merged` (`{number, merged_at, head_matches_tip}`), `unpushed_commits`,
-`tracked_changes`, `untracked_files`, `locked`, `upstream_gone`, `default_branch`. Unknown is
-`null`, never `false` or `0`.
+`content_merged`, `pr_merged` (`{number, merged_at, head_matches_tip, base_ref, into_default}`; counts as merged only when both are true), `unpushed_commits`,
+`tracked_changes`, `untracked_files`, `locked`, `upstream_gone`, `default_branch`,
+`merge_basis` (`"ancestor"`, `"content"`, `"pr"` or `null`), `fetched_at`, `fetch_age_secs`,
+`scheduled_by` (`[{source: "launchd"|"cron"|"provider", label, origin}]`), `ignored_data`
+(`{bytes, count, top: [{path, bytes}]}`, or `null`), `ready` (bool), `blockers` (check ids
+that did not pass), `checks` (`[{id, status: "pass"|"fail"|"unknown", evidence, verify}]`,
+empty unless the worktree is `ready`, `review` or `merged-locked`, or was asked for with
+`--check`), `tree_facts` (`{newest_write_unix, newest_write_path, nested_repos,
+unreadable, truncated}` for checked worktrees, else `null`). Unknown is `null`, never
+`false` or `0`.
+
+Schema 4 replaced the `merged-idle` verdict with `ready` (every readiness check passed) and
+`review` (merged and clean, at least one check failed or is unknown), and added `readiness`,
+`ready`, `blockers`, `checks` and `tree_facts`. A merged, clean worktree that a scheduled job
+references is now `review` with a `scheduled` blocker, and a merged one with `--no-procs` is
+`review` with an `in-use` blocker (both were other verdicts before). Check ids:
+`verdict`, `merged`, `clean`, `unpushed`, `fetch`, `in-use`, `last-seen`, `scheduled`,
+`recent-writes`, `agent-session`, `stash`, `dependent-branches`, `nested-repos`,
+`ignored-data`, `open-pr` (`--pr` only). See [readiness checks](WORKTREES.md#readiness-checks).
 
 See [worktree verdicts and limits](WORKTREES.md). MCP wraps bounded tool data; see
 [Agents and MCP](AGENTS.md) for its separate result envelope.
@@ -56,8 +75,8 @@ carry `footprint_note`: sums can count shared memory more than once.
 
 Worktree reports add `searched_folders` (configured roots and agent containers),
 `reclaimable_estimated: true` and `reclaimable_note`. Reclaimable disk space is
-an upper bound for measured merged-idle worktrees; APFS clones can free less,
-and unmeasured sizes are excluded. Raw verdict values are unchanged.
+an upper bound for measured ready worktrees; APFS clones can free less,
+and unmeasured sizes are excluded.
 
 MCP structured results add optional `caution` at the envelope level whenever
 any returned workload has confidence below high. It is present in the JSON text

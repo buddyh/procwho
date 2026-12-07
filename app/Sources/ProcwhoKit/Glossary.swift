@@ -41,7 +41,8 @@ public enum Glossary {
         Entry(id: "memory-pressure", section: "Measurements", title: "Memory pressure", text: "The kernel’s assessment of how well macOS can meet memory demand."),
         Entry(id: "load", section: "Measurements", title: "Load", text: "Average number of tasks running or waiting to run over one minute."),
         Entry(id: "swap", section: "Measurements", title: "Swap", text: "System-wide disk space used to hold memory pages outside RAM."),
-        Entry(id: "reclaimable", section: "Measurements", title: "Reclaimable", text: "Measured disk use of merged, idle worktrees, excluding unmeasured sizes."),
+        Entry(id: "reclaimable", section: "Measurements", title: "Reclaimable", text: "Measured disk use of ready worktrees, excluding unmeasured sizes."),
+        Entry(id: "blocker", section: "Measurements", title: "Blocker", text: "A readiness check that failed or could not be confirmed, which keeps a worktree in review."),
         Entry(id: "pid", section: "Measurements", title: "PID", text: "The numeric identifier of a running process."),
         Entry(id: "cwd", section: "Measurements", title: "Working folder", text: "The current working folder of a process."),
         Entry(id: "rss", section: "Measurements", title: "Resident memory", text: "Memory currently resident in RAM."),
@@ -56,9 +57,12 @@ public enum Glossary {
         Entry(id: "confidence:none", section: "Identity confidence", title: "None", text: "There is not enough evidence to identify an owner."),
         Entry(id: "confidence:n/a", section: "Identity confidence", title: "Not applicable", text: "Ownership confidence is not assigned to this group."),
         Entry(id: "confidence:declared", section: "Identity confidence", title: "Declared", text: "The owner comes from local configuration."),
-        Entry(id: "verdict:merged-idle", section: "Worktree verdicts", title: "Merged, idle", text: "Branch changes are merged, no unsaved work was found, and no observed process uses the folder."),
-        Entry(id: "verdict:merged-locked", section: "Worktree verdicts", title: "Merged, locked", text: "The worktree meets the merged, idle checks but Git has locked it."),
+        Entry(id: "verdict:default-branch", section: "Worktree verdicts", title: "Default branch", text: "A clean checkout of the default branch, usually kept on purpose rather than left over."),
+        Entry(id: "verdict:ready", section: "Worktree verdicts", title: "Ready", text: "Merged and clean, and every readiness check passed, so nothing was found that still uses it."),
+        Entry(id: "verdict:review", section: "Worktree verdicts", title: "Needs review", text: "Merged and clean, but a readiness check failed or could not be confirmed."),
+        Entry(id: "verdict:merged-locked", section: "Worktree verdicts", title: "Merged, locked", text: "Merged and clean, but Git has locked the worktree."),
         Entry(id: "verdict:has-work", section: "Worktree verdicts", title: "Has unsaved work", text: "Changed files, untracked files, or unmerged commits without a remote copy were found."),
+        Entry(id: "verdict:scheduled", section: "Worktree verdicts", title: "Scheduled", text: "A launchd job, crontab line or keep provider mentions this folder or a path inside it."),
         Entry(id: "verdict:in-use", section: "Worktree verdicts", title: "In use now", text: "An observed live process has its working folder here."),
         Entry(id: "verdict:stale", section: "Worktree verdicts", title: "Stale", text: "The worktree is clean, unmerged, not observed in use, and older than the configured activity limit."),
         Entry(id: "verdict:active", section: "Worktree verdicts", title: "Active", text: "The worktree has recent activity and is not known to be merged."),
@@ -85,7 +89,7 @@ public enum Glossary {
 
     public static let footprintSumHelp = "Sum of process footprints, not physical RAM use; shared memory can be counted twice."
     public static let sections = ["Workloads", "Measurements", "Identity confidence", "Worktree verdicts"]
-    public static let verdicts = ["merged-idle", "merged-locked", "has-work", "in-use", "stale", "active", "missing", "orphaned-dir", "unknown"]
+    public static let verdicts = ["ready", "review", "merged-locked", "default-branch", "has-work", "in-use", "scheduled", "stale", "active", "missing", "orphaned-dir", "unknown"]
     public static let confidenceLevels = ["exact", "high", "medium", "low", "none", "n/a", "declared"]
 
     public static func entry(_ id: String) -> Entry? { entries.first { $0.id == id } }

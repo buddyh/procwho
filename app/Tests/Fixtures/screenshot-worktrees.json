@@ -7,7 +7,7 @@
   "worktrees_found": 7,
   "totals": [
     {
-      "verdict": "merged-idle",
+      "verdict": "ready",
       "count": 3,
       "size_bytes": 6979321855,
       "size_unknown": 0
@@ -42,7 +42,7 @@
       "size_measured_unix": 1794758400, "path": "/Users/user/worktrees/web-app/feature-search", "discovered_via": "root",
       "repo": "web-app",
       "branch": "feature/search",
-      "verdict": "merged-idle",
+      "verdict": "ready",
       "size_bytes": 3865470566,
       "idle_secs": 1036800,
       "exists": true,
@@ -56,7 +56,7 @@
       "size_measured_unix": 1794758400, "path": "/Users/user/worktrees/api-server/fix-pagination", "discovered_via": "root",
       "repo": "api-server",
       "branch": "fix/pagination",
-      "verdict": "merged-idle",
+      "verdict": "ready",
       "size_bytes": 2254857830,
       "idle_secs": 777600,
       "exists": true,
@@ -70,7 +70,7 @@
       "size_measured_unix": 1794758400, "path": "/Users/user/worktrees/docs-site/docs-setup", "discovered_via": "root",
       "repo": "docs-site",
       "branch": "docs/setup",
-      "verdict": "merged-idle",
+      "verdict": "ready",
       "size_bytes": 858993459,
       "idle_secs": 1296000,
       "exists": true,

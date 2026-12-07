@@ -1,7 +1,9 @@
-//! Opt-in, bounded launchd label providers. Commands run directly in a read-only sandbox.
+//! Opt-in, bounded providers: launchd label providers, and keep providers that name paths a
+//! scheduler of the user's own uses. Commands run directly in a read-only sandbox.
 
 use crate::config::{read_bounded, safe, LabelProvider};
 use crate::model::Config;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -36,17 +38,57 @@ fn parse(bytes: &[u8], provider: &str) -> Option<Vec<ServiceLabel>> {
     Some(rows)
 }
 
+/// The keep-provider contract: a job or scheduler (`label`) and the absolute paths it uses.
+/// `~/` is expanded. Unknown row keys are discarded.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct KeepPaths {
+    pub label: String,
+    pub paths: Vec<String>,
+}
+
+/// Most paths allowed per keep-provider row. A row with more makes the whole output invalid,
+/// so no named path is silently dropped.
+const MAX_PATHS: usize = 64;
+
+fn parse_keep(bytes: &[u8], home: &str) -> Option<Vec<KeepPaths>> {
+    let mut rows: Vec<KeepPaths> = serde_json::from_slice(bytes).ok()?;
+    if rows.len() > 1024 {
+        return None;
+    }
+    if rows.iter().any(|r| r.paths.len() > MAX_PATHS) {
+        return None;
+    }
+    for row in &mut rows {
+        row.label = safe(&row.label);
+        let paths = std::mem::take(&mut row.paths);
+        row.paths = paths
+            .iter()
+            .filter(|p| !p.contains('\0'))
+            .map(|p| crate::config::expand_home(Path::new(p), Path::new(home)))
+            .filter(|p| p.is_absolute())
+            .map(|p| p.display().to_string())
+            .collect();
+    }
+    rows.retain(|r| !r.label.is_empty() && !r.paths.is_empty());
+    Some(rows)
+}
+
+#[cfg(test)]
+fn cache_name(p: &LabelProvider) -> String {
+    cache_file("label-provider", p)
+}
+
 // Stable FNV-1a fingerprint of the full configuration. No command arguments are stored in
 // the filename or cache, and a changed command cannot reuse an old command's labels.
-fn cache_name(p: &LabelProvider) -> String {
+fn cache_file(prefix: &str, p: &LabelProvider) -> String {
     let encoded = serde_json::to_vec(p).unwrap_or_default();
     let hash = encoded.iter().fold(0xcbf29ce484222325u64, |h, b| {
         (h ^ *b as u64).wrapping_mul(0x100000001b3)
     });
-    format!("label-provider-{hash:016x}.json")
+    format!("{prefix}-{hash:016x}.json")
 }
 
-fn save(path: &Path, rows: &[ServiceLabel]) -> std::io::Result<()> {
+fn save<T: Serialize>(path: &Path, rows: &[T]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path
@@ -80,8 +122,24 @@ fn save(path: &Path, rows: &[ServiceLabel]) -> std::io::Result<()> {
     result
 }
 
-fn load_one(cfg: &Config, p: &LabelProvider) -> (Vec<ServiceLabel>, String) {
-    let cache = cfg.state.join(cache_name(p));
+/// How fresh a provider's rows are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Freshness {
+    /// Just ran, or cached within its TTL.
+    Current,
+    /// The command failed; rows come from an older cache.
+    Stale,
+    /// The command failed and nothing is cached.
+    Unavailable,
+}
+
+fn load_rows<T: Serialize + DeserializeOwned + Clone>(
+    cfg: &Config,
+    p: &LabelProvider,
+    kind: &str,
+    parse: impl Fn(&[u8]) -> Option<Vec<T>>,
+) -> (Vec<T>, String, Freshness) {
+    let cache = cfg.state.join(cache_file(&format!("{kind}-provider"), p));
     let age = std::fs::metadata(&cache)
         .and_then(|m| m.modified())
         .ok()
@@ -89,17 +147,21 @@ fn load_one(cfg: &Config, p: &LabelProvider) -> (Vec<ServiceLabel>, String) {
         .map(|d| d.as_secs());
     let cached = read_bounded(&cache, MAX_BYTES as u64)
         .ok()
-        .and_then(|b| parse(&b, &p.name));
-    let prefix = format!("label provider '{}'", safe(&p.name));
+        .and_then(|b| parse(&b));
+    let prefix = format!("{kind} provider '{}'", safe(&p.name));
     if let (Some(age), Some(rows)) = (age, cached.as_ref()) {
         if age < p.ttl_seconds {
-            return (rows.clone(), format!("{prefix}: cached {age}s old"));
+            return (
+                rows.clone(),
+                format!("{prefix}: cached {age}s old"),
+                Freshness::Current,
+            );
         }
     }
     let mut command = vec!["/usr/bin/sandbox-exec", "-p", SANDBOX];
     command.extend(p.command.iter().map(String::as_str));
     let fresh = crate::sys::run_bounded(&command, TIMEOUT_SECONDS, MAX_BYTES)
-        .and_then(|s| parse(s.as_bytes(), &p.name));
+        .and_then(|s| parse(s.as_bytes()));
     match fresh {
         Some(rows) => {
             let note = if save(&cache, &rows).is_err() {
@@ -107,21 +169,55 @@ fn load_one(cfg: &Config, p: &LabelProvider) -> (Vec<ServiceLabel>, String) {
             } else {
                 ""
             };
-            (rows, format!("{prefix}: fresh{note}"))
+            (rows, format!("{prefix}: fresh{note}"), Freshness::Current)
         }
         None => match (cached, age) {
             (Some(rows), Some(age)) => (
                 rows,
                 format!("{prefix}: unavailable or invalid output; STALE cache {age}s old"),
+                Freshness::Stale,
             ),
             _ => (
                 vec![],
                 format!(
-                    "{prefix}: unavailable, timed out, oversized or invalid JSON; labels unknown"
+                    "{prefix}: unavailable, timed out, oversized or invalid JSON; {kind}s unknown"
                 ),
+                Freshness::Unavailable,
             ),
         },
     }
+}
+
+fn load_one(cfg: &Config, p: &LabelProvider) -> (Vec<ServiceLabel>, String) {
+    let (rows, note, _) = load_rows(cfg, p, "label", |b| parse(b, &p.name));
+    (rows, note)
+}
+
+/// What one keep provider said.
+#[derive(Debug, Clone)]
+pub struct KeepResult {
+    pub name: String,
+    pub rows: Vec<KeepPaths>,
+    /// The command ran (or its cache is within TTL). False for a stale cache or a failure:
+    /// paths it would name are then unknown.
+    pub complete: bool,
+    pub note: String,
+}
+
+/// Run every configured keep provider (sequentially; each is bounded to 2 s and 256 KB).
+pub fn collect_keep(cfg: &Config, providers: &[LabelProvider]) -> Vec<KeepResult> {
+    providers
+        .iter()
+        .map(|p| {
+            let (rows, note, f) = load_rows(cfg, p, "keep", |b| parse_keep(b, &cfg.home));
+            KeepResult {
+                name: safe(&p.name),
+                rows,
+                complete: f == Freshness::Current,
+                note,
+            }
+        })
+        .collect()
 }
 
 /// Run only configured providers, in parallel. First configured provider wins duplicate labels.
@@ -217,6 +313,51 @@ mod tests {
         assert!(note.contains("STALE"), "{note}");
         assert_eq!(labels.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn keep_providers_expand_home_drop_relative_paths_and_report_failure() {
+        let rows = parse_keep(
+            br#"[{"label":"nightly\u001b","paths":["~/w/x","rel/y","/abs/z"],"extra":1},{"label":"none","paths":["rel"]}]"#,
+            "/Users/u",
+        )
+        .unwrap();
+        assert_eq!(
+            rows,
+            vec![KeepPaths {
+                label: "nightly".into(),
+                paths: vec!["/Users/u/w/x".into(), "/abs/z".into()]
+            }]
+        );
+        assert!(parse_keep(b"{}", "/").is_none());
+        let paths: Vec<String> = (0..=MAX_PATHS).map(|i| format!("/w/{i}")).collect();
+        let oversized = serde_json::json!([{"label": "big", "paths": paths}]).to_string();
+        assert!(parse_keep(oversized.as_bytes(), "/").is_none());
+
+        let dir = std::env::temp_dir().join(format!("procwho-keep-{}", std::process::id()));
+        let cfg = Config {
+            home: "/Users/u".into(),
+            state: dir.clone(),
+            registry: dir.join("none"),
+        };
+        let ok = LabelProvider {
+            name: "jobs".into(),
+            command: vec![
+                "/bin/echo".into(),
+                r#"[{"label":"backup","paths":["~/w/x"]}]"#.into(),
+            ],
+            ttl_seconds: 0,
+        };
+        let bad = LabelProvider {
+            name: "broken".into(),
+            command: vec!["/missing/procwho-keep".into()],
+            ttl_seconds: 0,
+        };
+        let r = collect_keep(&cfg, &[ok, bad]);
+        assert!(r[0].complete, "{}", r[0].note);
+        assert_eq!(r[0].rows[0].paths, vec!["/Users/u/w/x".to_string()]);
+        assert!(!r[1].complete && r[1].rows.is_empty(), "{}", r[1].note);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

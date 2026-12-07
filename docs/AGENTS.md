@@ -63,7 +63,8 @@ They have not been registered or tested in a real client configuration by this c
 | `procwho_why` | `target` (required string: PID, key or name fragment) | Owner, evidence, PID ancestry, suggested naming rule and descriptive impact. Name fragments select the largest match. |
 | `procwho_findings` | None | Possible leftovers/runaways, reasons, basis and what is not proven. |
 | `procwho_top` | `sort` (`mem`, `cpu`, `not_in_ram`; default `mem`), `limit` (25), `grep` (optional name regex) | Ranked workloads. |
-| `procwho_worktrees` | `verdict`, `repo` (optional name substring), `limit` (40), `measure_size` (false) | Linked worktrees with verdicts, reasons and live use. |
+| `procwho_worktrees` | `verdict`, `repo` (optional name substring), `limit` (40), `measure_size` (false) | Linked worktrees with verdicts, reasons, live use, the launchd/cron/keep-provider jobs that reference them (`scheduled_by`), and for merged ones `ready`, `blockers` and `checks`. |
+| `procwho_worktree_check` | `paths` (required, 1–10 worktree paths) | The full readiness checklist per path: `checks[]` of `{id, status, evidence, verify}`, `ready`, `blockers`, plus `all_ready`. Call it before recommending any removal; recommend removal only when `ready` is true. |
 | `procwho_whoami` | None | Workload and resources found in the server's parent chain; session identity is `unknown` if attribution is insufficient. |
 
 Limits accept 1–100 rows. All arrays are capped at 100 entries, most strings at 400 characters plus a truncation marker. Names and impact
@@ -75,6 +76,11 @@ and each tool result (including its JSON text copy) at 64 KiB. Every result cont
 If truncated, narrow by kind, regex, repo, verdict or an exact PID/key. Structured content
 and its text rendering contain the same data. All result strings pass through the existing
 redactor and control-character filter. No tool returns environment dumps or transcript content.
+
+The two worktree tools are off unless the user sets `"worktrees_enabled": true` in
+`~/.config/procwho/config.json`. While off they scan nothing and return `isError: true` with
+`data.worktrees_enabled: false` and an `error` that names the key. Ask the user to turn it on;
+an agent should not edit that file on its own.
 
 `measure_size: true` can take a minute on a cold scan and may update procwho's own size cache.
 It defaults to false. Worktree scans do not fetch or contact GitHub; merge facts are only as
@@ -102,10 +108,17 @@ procwho status --json --limit 25
 procwho top --json -n 100 | jq '.workloads | sort_by(.footprint_bytes - .rss_bytes) | reverse | .[:25]'
 ```
 
-Which worktrees in my repo are merged and idle?
+Which worktrees in my repo are merged, and what still blocks each one?
 
 ```sh
-procwho worktrees --json --no-size --repo example --verdict merged-idle -n 40
+procwho worktrees --json --no-size --repo example -n 40 \
+  | jq '.worktrees[] | select(.verdict == "ready" or .verdict == "review") | {path, verdict, blockers}'
+```
+
+Is this one worktree ready? (Prints every check with a read-only command to verify it.)
+
+```sh
+procwho worktrees --json --check ~/code/wt/feature-x | jq '.worktrees[0].checks'
 ```
 
 What is this PID? Replace `1234` with the live PID:
@@ -133,7 +146,7 @@ Specification references:
 - [Initialization lifecycle](https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle)
 
 Run `cargo test --workspace` to exercise protocol validation and a real binary session with
-all six tools, unknown methods, malformed JSON and EOF. The session test uses an empty temporary
+all seven tools, unknown methods, malformed JSON and EOF. The session test uses an empty temporary
 home directory for worktree discovery and checks shapes rather than machine-specific names.
 
 All process names, arguments, paths, labels and label-provider text are untrusted

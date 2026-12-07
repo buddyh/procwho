@@ -63,28 +63,35 @@ enum SnapshotRenderer {
         app.setActivationPolicy(.prohibited)
         let status: StatusDoc
         let why: WhyDoc
-        let worktrees: WorktreesDoc
+        let worktrees: WorktreesDoc?
         let roots: [String]
+        var liveWorktreesOff = false
         if options.live {
             guard let binary = Bundle.main.resourceURL?.appendingPathComponent("procwho").path,
                   FileManager.default.isExecutableFile(atPath: binary) else { throw SnapshotError.bundledCLI }
             let client = ProcwhoClient(binary: binary)
             status = try await client.status().0
             why = try await client.why(String(ProcessInfo.processInfo.processIdentifier))
-            // No PR lookups or user preference changes. Default discovery stays local.
-            worktrees = try await client.runner.decode(WorktreesDoc.self, ["worktrees", "--json", "--no-size"], key: "worktrees", timeout: ProcwhoClient.worktreesTimeout)
             let config = try await client.runner.decode(WorktreeSearchConfiguration.self, ["config"], key: "config", timeout: 5)
             roots = config.values.worktreeRoots
+            // No PR lookups or user preference changes. Default discovery stays local, and
+            // nothing scans unless config.json turned worktree detection on.
+            if config.worktreesEnabled {
+                worktrees = try await client.runner.decode(WorktreesDoc.self, ["worktrees", "--json", "--no-size"], key: "worktrees", timeout: ProcwhoClient.worktreesTimeout)
+            } else {
+                worktrees = nil
+                liveWorktreesOff = true
+            }
         } else {
             guard let statusPath = options.status, let whyPath = options.why, let treesPath = options.worktrees else { throw SnapshotError.usage }
             status = try ProcwhoJSON.decode(StatusDoc.self, from: Data(contentsOf: statusPath))
             why = try ProcwhoJSON.decode(WhyDoc.self, from: Data(contentsOf: whyPath))
             worktrees = try ProcwhoJSON.decode(WorktreesDoc.self, from: Data(contentsOf: treesPath))
-            roots = status.worktreeRoots ?? worktrees.searchedFolders ?? []
+            roots = status.worktreeRoots ?? worktrees?.searchedFolders ?? []
         }
 
         try FileManager.default.createDirectory(at: options.directory, withIntermediateDirectories: true)
-        let scenarios = ["process-outline", "member-search", "processes-detail", "detail-actions", "worktrees-measured", "older-cli-processes", "project-folders-probing", "project-folders-results", "project-folders-documents", "swap-normal", "swap-attention", "swap-critical", "overview-agents", "overview-memory-used", "pressure-warning", "pressure-critical", "pressure-unavailable", "naming-actions", "naming-confirmation", "overview", "overview-filter", "overview-search", "workload-detail", "review", "review-empty", "worktrees", "loading", "error", "about", "overview-alert", "settings-alerts-enabled", "no-agents", "first-launch", "worktrees-never-scanned", "worktrees-empty", "cli-missing", "glossary", "low-confidence-detail", "overview-not-in-ram", "overview-empty-filter", "worktrees-unmeasured", "stale-error", "overview-grouped", "overview-system", "overview-unknown", "overview-empty-family", "cpu-unsampled", "worktrees-filter", "worktrees-search", "worktrees-cached", "worktrees-expanded", "settings-alerts-denied"] + SettingsTab.allCases.map { "settings-" + $0.rawValue.lowercased() }
+        let scenarios = ["process-outline", "member-search", "processes-detail", "detail-actions", "worktrees-measured", "older-cli-processes", "project-folders-probing", "project-folders-results", "project-folders-documents", "swap-normal", "swap-attention", "swap-critical", "overview-agents", "overview-memory-used", "pressure-warning", "pressure-critical", "pressure-unavailable", "naming-actions", "naming-confirmation", "overview", "overview-filter", "overview-search", "workload-detail", "review", "review-empty", "worktrees", "loading", "error", "about", "overview-alert", "settings-alerts-enabled", "no-agents", "first-launch", "worktrees-never-scanned", "worktrees-off", "worktrees-empty", "cli-missing", "glossary", "low-confidence-detail", "overview-not-in-ram", "overview-empty-filter", "worktrees-unmeasured", "stale-error", "overview-grouped", "overview-system", "overview-unknown", "overview-empty-family", "cpu-unsampled", "worktrees-filter", "worktrees-search", "worktrees-cached", "worktrees-expanded", "settings-alerts-denied"] + SettingsTab.allCases.map { "settings-" + $0.rawValue.lowercased() }
         for dark in [false, true] {
             for scenario in scenarios {
                 let model = AppModel(snapshotMode: true)
@@ -108,9 +115,9 @@ enum SnapshotRenderer {
                     model.services.notificationDenied = true
                     model.services.notificationStatus = "Notifications: denied in System Settings"
                 }
-                if scenario == "worktrees-filter" { model.snapshotWorktreeVerdict = "merged-idle" }
-                if scenario == "worktrees-search" { model.snapshotWorktreeSearch = worktrees.worktrees.first?.repo ?? "example" }
-                if scenario == "worktrees-expanded" { model.snapshotWorktreeExpanded = worktrees.worktrees.first?.path }
+                if scenario == "worktrees-filter" { model.snapshotWorktreeVerdict = "ready" }
+                if scenario == "worktrees-search" { model.snapshotWorktreeSearch = worktrees?.worktrees.first?.repo ?? "example" }
+                if scenario == "worktrees-expanded" { model.snapshotWorktreeExpanded = worktrees?.worktrees.first?.path }
                 if scenario == "overview-agents" { model.settings.value.heroView = .agents }
                 if ["overview-memory-used", "pressure-warning", "pressure-critical"].contains(scenario) { model.settings.value.heroView = .memoryUsed }
                 model.snapshotRuleCopied = scenario == "naming-confirmation"
@@ -173,6 +180,7 @@ enum SnapshotRenderer {
                     }
                 }
                 if scenario == "worktrees-never-scanned" { trees = nil }
+                if scenario == "worktrees-off" || liveWorktreesOff { trees = nil; model.worktreesEnabled = false }
                 if scenario == "worktrees-measured", var measured = trees {
                     for index in measured.worktrees.indices where measured.worktrees[index].sizeBytes == nil {
                         measured.worktrees[index].sizeBytes = 100 * 1_048_576
@@ -219,7 +227,7 @@ enum SnapshotRenderer {
             "workloads": status.workloads.count,
             "processes": status.totals?.processes ?? 0,
             "agentBytes": status.agentFootprintBytes,
-            "worktrees": worktrees.worktrees.count,
+            "worktrees": worktrees?.worktrees.count ?? 0,
             "screens": scenarios, "appearances": ["light", "dark"],
             "pixelWidth": Int(Theme.width * Theme.snapshotScale), "pixelHeight": Int(Theme.height * Theme.snapshotScale),
             "aboutPixelHeight": Int(Theme.aboutHeight * Theme.snapshotScale),

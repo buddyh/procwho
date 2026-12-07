@@ -6,12 +6,13 @@
 //!
 //! Read-only: procwho-wt runs only read commands (`worktree list`, `for-each-ref`,
 //! `symbolic-ref`, `branch --merged`, `merge-base --is-ancestor`, `log`, `status`,
-//! `rev-list`, `rev-parse`), each with `-c core.fsmonitor=false -c core.untrackedCache=false
+//! `rev-list`, `rev-parse`, `ls-files`), each with `-c core.fsmonitor=false -c core.untrackedCache=false
 //! --no-optional-locks`, so it never starts an fsmonitor daemon or takes the index lock. It
 //! never fetches, prunes, removes or checks out anything. The one command that writes,
 //! `merge-tree --write-tree` (squash/rebase merge detection), writes only into a temp object
 //! directory under a sandbox that denies every other file write; see
-//! [`git::content_merged`]. Procwho keeps its own size cache and bounded repository memory
+//! [`git::content_merged`]. To find worktrees a scheduled job runs from, it reads launchd job
+//! plists and runs `crontab -l` ([`schedule`]). Procwho keeps its own size cache and bounded repository memory
 //! (`<state>/worktree-sizes.json` and `<state>/known-repos.json`).
 //!
 //! ```no_run
@@ -22,14 +23,18 @@
 
 pub mod discover;
 pub mod git;
+pub mod ignored;
 pub mod known;
 pub mod pr;
+pub mod readiness;
 mod render;
+pub mod schedule;
 pub mod size;
 pub mod verdict;
 
+pub use readiness::{AgentSession, Check, Input, KeepSource, SeenHistory, SeenUse, Sessions};
 pub use render::{fmt_age, fmt_bytes, render};
-pub use verdict::{Facts, Verdict};
+pub use verdict::{Facts, MergeBasis, Verdict};
 
 use discover::{canon, Found};
 use git::{At, BranchRef, WtEntry};
@@ -62,6 +67,18 @@ pub enum Sort {
     Repo,
 }
 
+/// Where scheduled-job definitions come from.
+#[derive(Debug, Clone, Default)]
+pub enum Schedules {
+    /// Read launchd plists and `crontab -l` on this machine.
+    #[default]
+    System,
+    /// Do not check scheduled jobs.
+    Off,
+    /// Use these jobs (tests, or a caller that already read them).
+    Given(Vec<schedule::Job>),
+}
+
 /// Scan options. [`Options::default`] gives the documented defaults.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -92,6 +109,24 @@ pub struct Options {
     pub pr: bool,
     /// The `gh` program used when `pr` is on.
     pub gh: PathBuf,
+    /// Scheduled jobs that can keep an idle worktree in use.
+    pub schedules: Schedules,
+    /// Paths named by user-configured keep providers (from procwho-proc).
+    pub keep: Vec<KeepSource>,
+    /// Working directories from procwho's process history (from procwho-proc).
+    pub history: Input<SeenHistory>,
+    /// Recent agent sessions and their working directories (from procwho-proc).
+    pub sessions: Input<Sessions>,
+    /// Claude Code's configuration directory, for the agent-session verify command.
+    pub claude_dir: Option<PathBuf>,
+    /// A repo fetched longer ago than this blocks `ready`.
+    pub fetch_max_days: u32,
+    /// Writes and agent sessions newer than this many days block `ready`.
+    pub recent_days: u32,
+    /// The process history must span this many hours before "never seen here" counts.
+    pub history_min_hours: u32,
+    /// Also build the readiness checklist for these worktree paths, whatever their verdict.
+    pub check_paths: Vec<PathBuf>,
 }
 
 impl Default for Options {
@@ -115,6 +150,15 @@ impl Default for Options {
             repo: None,
             pr: false,
             gh: PathBuf::from("gh"),
+            schedules: Schedules::System,
+            keep: Vec::new(),
+            history: Input::Unchecked,
+            sessions: Input::Unchecked,
+            claude_dir: None,
+            fetch_max_days: 7,
+            recent_days: 7,
+            history_min_hours: 24,
+            check_paths: Vec::new(),
         }
     }
 }
@@ -171,20 +215,42 @@ pub struct Worktree {
     /// Merged GitHub PR from this branch (`--pr` only; `null` otherwise or when none).
     pub pr_merged: Option<pr::PrMerged>,
     pub default_branch: Option<String>,
+    /// Which check decided "merged": `ancestor`, `content` or `pr`; `null` when not merged
+    /// or unknown.
+    pub merge_basis: Option<MergeBasis>,
+    /// Unix time of `FETCH_HEAD` in the common git dir, and its age: merge facts are only as
+    /// fresh as this. `null` when the repo was never fetched.
+    pub fetched_at: Option<i64>,
+    pub fetch_age_secs: Option<i64>,
     /// Unix time of the latest activity signal.
     pub last_activity_unix: Option<i64>,
     pub idle_secs: Option<i64>,
     pub size_bytes: Option<u64>,
     pub rebuildable_bytes: Option<u64>,
+    /// Gitignored files git cannot rebuild (`.env*`, `data/`, `*.db`, logs, ...), checked for
+    /// `ready`, `review`, `merged-locked` and `stale` worktrees. Blocks `ready`.
+    /// `null` when not checked or none found.
+    pub ignored_data: Option<ignored::IgnoredData>,
     pub size_cached: bool,
     pub size_measured_unix: Option<i64>,
     pub size_cache_age_secs: Option<i64>,
     pub in_use: Option<bool>,
     pub in_use_procs: Option<usize>,
     pub in_use_workloads: Vec<String>,
+    /// launchd jobs and crontab lines that reference a path in this worktree.
+    pub scheduled_by: Vec<schedule::ScheduleRef>,
+    /// Newest write and nested repositories found by the file walk (checked worktrees only).
+    pub tree_facts: Option<size::TreeFacts>,
     /// Milliseconds spent in git calls for this worktree.
     pub git_ms: u64,
     pub verdict: Verdict,
+    /// Every readiness check passed (only ever true for `ready`).
+    pub ready: bool,
+    /// Ids of the readiness checks that failed or are unknown.
+    pub blockers: Vec<&'static str>,
+    /// The readiness checklist, for merged candidates (`ready`, `review`, `merged-locked`)
+    /// and any path asked for; empty otherwise.
+    pub checks: Vec<Check>,
     /// Facts worth seeing at a glance that are not verdicts: `upstream-gone` (the branch's
     /// upstream was deleted, often after a merged PR), `locked`, `detached`.
     pub flags: Vec<&'static str>,
@@ -200,12 +266,28 @@ pub struct VerdictTotal {
     pub count: usize,
     pub size_bytes: u64,
     pub rebuildable_bytes: u64,
+    /// Ignored, non-rebuildable bytes, and how many worktrees in this group hold any.
+    pub ignored_data_bytes: u64,
+    pub ignored_data_worktrees: usize,
     /// Worktrees in this group whose size is unknown (not included in the bytes).
     pub size_unknown: usize,
 }
 
 /// Version of the JSON report layout. Bumped when a documented key changes meaning or name.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
+
+/// How many merged worktrees are ready, how many need review, and what blocks them.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Readiness {
+    pub ready: usize,
+    pub ready_bytes: u64,
+    /// Ready worktrees whose size is unknown (not in `ready_bytes`).
+    pub ready_unsized: usize,
+    /// `review` plus `merged-locked`.
+    pub review: usize,
+    /// Blocker id and how many reported worktrees it blocks, most common first.
+    pub top_blockers: Vec<(String, usize)>,
+}
 
 /// Result of [`scan`].
 #[derive(Debug, Clone, Serialize)]
@@ -226,6 +308,7 @@ pub struct Report {
     pub reclaimable_estimated: bool,
     pub reclaimable_note: &'static str,
     pub totals: Vec<VerdictTotal>,
+    pub readiness: Readiness,
     pub repos: Vec<RepoInfo>,
     pub worktrees: Vec<Worktree>,
     pub sizes_walked: usize,
@@ -246,6 +329,13 @@ fn now_unix() -> i64 {
 fn mtime(p: &Path) -> Option<i64> {
     use std::os::unix::fs::MetadataExt;
     std::fs::symlink_metadata(p).ok().map(|m| m.mtime())
+}
+
+/// The latest of git's own times for a worktree. Times after `now` are dropped first: a commit
+/// dated in the future says nothing about when git last touched the worktree, and would hide
+/// every write made since.
+fn git_baseline(times: &[i64], now: i64) -> Option<i64> {
+    times.iter().copied().filter(|t| *t <= now).max()
 }
 
 /// Run `f` over `items` on `jobs` threads; results come back in input order.
@@ -293,6 +383,10 @@ struct RepoScan {
     default_tree: Option<String>,
     /// Merged PRs of the GitHub remote (`--pr` only).
     prs: Option<Vec<pr::MergedPr>>,
+    /// Open PRs of the GitHub remote (`--pr` only); `Err` when they could not be read.
+    open_prs: Option<Result<Vec<pr::MergedPr>, String>>,
+    /// `git stash list`: (ref, subject).
+    stashes: Result<Vec<(String, String)>, String>,
 }
 
 fn repo_display(git_dir: &Path) -> (String, PathBuf) {
@@ -354,6 +448,8 @@ fn scan_repo(
         default_sha: None,
         default_tree: None,
         prs: None,
+        open_prs: None,
+        stashes: Err("not read".into()),
     };
     // `git worktree list` reads `<common>/worktrees/*`; with none there is nothing linked,
     // so skip the spawn (most repos on a machine have no linked worktrees).
@@ -402,8 +498,29 @@ fn scan_repo(
             HashMap::new()
         }
     };
+    // A remote counts when it is configured, even with no tracking refs yet: then the merge
+    // facts have nothing fresh to compare with. `config --get-regexp` exits 1 for no match.
+    let remote_urls = match git::run(
+        At::GitDir(git_dir),
+        &["config", "--get-regexp", r"^remote\..*\.url$"],
+        t,
+    ) {
+        git::GitOut::Done {
+            code: 0, stdout, ..
+        } => Some(stdout),
+        git::GitOut::Done { code: 1, .. } => Some(String::new()),
+        other => {
+            info.notes.push(format!(
+                "remote config: {}",
+                other.ok().err().unwrap_or_default()
+            ));
+            None
+        }
+    };
     if remotes.is_ok() {
-        info.has_remotes = Some(!remote_refs.is_empty());
+        info.has_remotes = remote_urls
+            .as_ref()
+            .map(|u| !remote_refs.is_empty() || !u.trim().is_empty());
     }
     match g(&["for-each-ref", git::BRANCH_FORMAT, "refs/heads"]) {
         Ok(o) => {
@@ -470,8 +587,19 @@ fn scan_repo(
         }
     }
 
+    rs.stashes = g(&["stash", "list", "--format=%gd%x09%gs"]).map(|o| {
+        o.lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(r, s)| (r.to_string(), s.to_string()))
+            .collect()
+    });
     if let Some(cache) = prc {
-        let urls = g(&["config", "--get-regexp", r"^remote\..*\.url$"]).unwrap_or_default();
+        let urls = remote_urls.clone().unwrap_or_default();
+        if let Some(slug) = github_remote(&urls) {
+            rs.open_prs = Some(pr::open_prs(&opts.gh, &slug, cache, now).map(|r| r.0));
+        } else {
+            rs.open_prs = Some(Ok(Vec::new()));
+        }
         match github_remote(&urls) {
             Some(slug) => match pr::merged_prs(&opts.gh, &slug, cache, now) {
                 Ok((prs, age)) => {
@@ -539,6 +667,22 @@ fn scan_repo(
     rs
 }
 
+/// Whether `branch` is the repo's default branch: the same name as the default ref's branch
+/// (`main` for `origin/main` or local `main`). Tracking the default ref is not enough:
+/// `git worktree add -b feat <path> origin/main` makes every new feature branch track it.
+///
+/// ```
+/// use procwho_wt::is_default_branch;
+/// assert!(is_default_branch("main", "origin/main"));
+/// assert!(is_default_branch("main", "main"));
+/// assert!(is_default_branch("trunk", "upstream/trunk"));
+/// assert!(!is_default_branch("feat", "origin/main"));
+/// assert!(!is_default_branch("origin/main", "origin/main"));
+/// ```
+pub fn is_default_branch(branch: &str, default_ref: &str) -> bool {
+    branch == default_ref.split_once('/').map_or(default_ref, |(_, b)| b)
+}
+
 fn is_zero(sha: &str) -> bool {
     sha.bytes().all(|b| b == b'0')
 }
@@ -565,6 +709,16 @@ struct Shared<'a> {
     skip: HashSet<PathBuf>,
     /// `Err(why)` when `git merge-tree --write-tree` is not available.
     merge_tree: Result<(), String>,
+    /// Scheduled jobs (empty when not checked).
+    jobs: &'a [schedule::Job],
+    /// Why scheduled jobs are not fully known (empty when they are).
+    schedules_incomplete: Vec<String>,
+    /// Paths the readiness checklist is also built for.
+    check_paths: HashSet<PathBuf>,
+    /// Canonical form of each history use and agent session cwd, in input order, so
+    /// `/tmp/x` matches a worktree at `/private/tmp/x`.
+    seen_canon: Vec<PathBuf>,
+    session_canon: Vec<PathBuf>,
 }
 
 fn in_use(sh: &Shared<'_>, job: &WtJob) -> (Option<bool>, usize, Vec<String>) {
@@ -585,8 +739,13 @@ fn in_use(sh: &Shared<'_>, job: &WtJob) -> (Option<bool>, usize, Vec<String>) {
     (Some(n > 0), n, names)
 }
 
-fn measure(sh: &Shared<'_>, job: &WtJob, w: &mut Worktree) -> (bool, bool) {
-    // returns (walked, cached)
+fn measure(
+    sh: &Shared<'_>,
+    job: &WtJob,
+    w: &mut Worktree,
+    facts: &mut Option<Result<size::TreeFacts, String>>,
+) -> (bool, bool) {
+    // returns (walked, cached); `facts` is filled when the walk ran now
     if !sh.opts.size {
         w.notes.push("size not measured (--no-size)".into());
         return (false, false);
@@ -605,8 +764,9 @@ fn measure(sh: &Shared<'_>, job: &WtJob, w: &mut Worktree) -> (bool, bool) {
         w.size_cache_age_secs = Some(age);
         return (false, true);
     }
-    match size::dir_size(&job.canon, &sh.skip) {
-        Ok(s) => {
+    match size::dir_size_and_facts(&job.canon, &sh.skip) {
+        Ok((s, f)) => {
+            *facts = Some(Ok(f));
             apply_size(w, s);
             let measured = now_unix();
             w.size_measured_unix = Some(measured);
@@ -707,24 +867,43 @@ fn scan_worktree(sh: &Shared<'_>, job: &WtJob) -> (Worktree, bool, bool) {
         content_merged: None,
         pr_merged: None,
         default_branch: repo.and_then(|r| r.info.default_branch.clone()),
+        merge_basis: None,
+        fetched_at: repo.and_then(|r| r.info.fetched_at),
+        fetch_age_secs: repo.and_then(|r| r.info.fetch_age_secs),
         last_activity_unix: None,
         idle_secs: None,
         size_bytes: None,
         rebuildable_bytes: None,
+        ignored_data: None,
         size_cached: false,
         size_measured_unix: None,
         size_cache_age_secs: None,
         in_use: None,
         in_use_procs: None,
         in_use_workloads: Vec::new(),
+        scheduled_by: Vec::new(),
+        tree_facts: None,
         git_ms: 0,
         verdict: Verdict::Unknown,
+        ready: false,
+        blockers: Vec::new(),
+        checks: Vec::new(),
         flags: Vec::new(),
         reasons: Vec::new(),
         notes: Vec::new(),
     };
     let mut context = Vec::new();
     let (mut walked, mut cached) = (false, false);
+    let mut facts: Option<Result<size::TreeFacts, String>> = None;
+    // When git itself last wrote this worktree's state or committed its tip.
+    let mut git_times: Vec<i64> = Vec::new();
+    let mut in_progress: Vec<&'static str> = Vec::new();
+    let scheduled: Vec<&schedule::Job> = sh
+        .jobs
+        .iter()
+        .filter(|j| j.references(&[&job.canon, &job.path]))
+        .collect();
+    w.scheduled_by = scheduled.iter().map(|j| j.to_ref()).collect();
     if exists {
         let (iu, n, names) = in_use(sh, job);
         w.in_use = iu;
@@ -798,11 +977,13 @@ fn scan_worktree(sh: &Shared<'_>, job: &WtJob) -> (Worktree, bool, bool) {
                 }
                 if let Some(ct) = b.commit_time {
                     activity.push(ct);
+                    git_times.push(ct);
                 }
             }
             if let Some(h) = &w.head {
                 if let Some(ct) = r.commit_times.get(h) {
                     activity.push(*ct);
+                    git_times.push(*ct);
                 }
             }
             // Merged into the default branch?
@@ -821,12 +1002,24 @@ fn scan_worktree(sh: &Shared<'_>, job: &WtJob) -> (Worktree, bool, bool) {
             }
             // Merged GitHub PR from this branch (--pr).
             if let (Some(prs), Some(b)) = (&r.prs, &w.branch) {
-                w.pr_merged = pr::match_branch(prs, b, w.head.as_deref());
-                if let Some(p) = w.pr_merged.as_ref().filter(|p| !p.head_matches_tip) {
-                    context.push(format!(
+                let default = r
+                    .info
+                    .default_branch
+                    .as_deref()
+                    .map(|d| d.split_once('/').map_or(d, |x| x.1));
+                w.pr_merged = pr::match_branch(prs, b, w.head.as_deref(), default);
+                match w.pr_merged.as_ref() {
+                    Some(p) if !p.head_matches_tip => context.push(format!(
                         "PR #{} from a branch named {b} was merged {}, but at a different tip",
                         p.number, p.merged_at
-                    ));
+                    )),
+                    Some(p) if !p.into_default => context.push(format!(
+                        "PR #{} was merged at this tip, but into {}, not {}",
+                        p.number,
+                        p.base_ref,
+                        default.unwrap_or("the default branch")
+                    )),
+                    _ => {}
                 }
             }
             // Not an ancestor: are its changes in the default branch anyway?
@@ -845,36 +1038,60 @@ fn scan_worktree(sh: &Shared<'_>, job: &WtJob) -> (Worktree, bool, bool) {
                     .map(|g| g.gitdir)
             };
             if let Some(gd) = gitdir {
+                // A paused rebase or merge keeps its state (and work) in the gitdir, which
+                // removing the worktree deletes.
+                for (f, what) in [
+                    ("rebase-merge", "rebase"),
+                    ("rebase-apply", "rebase or am"),
+                    ("MERGE_HEAD", "merge"),
+                    ("CHERRY_PICK_HEAD", "cherry-pick"),
+                    ("REVERT_HEAD", "revert"),
+                    ("BISECT_LOG", "bisect"),
+                ] {
+                    if std::fs::symlink_metadata(gd.join(f)).is_ok() {
+                        in_progress.push(what);
+                    }
+                }
                 for f in ["index", "HEAD", "logs/HEAD"] {
                     if let Some(m) = mtime(&gd.join(f)) {
                         activity.push(m);
+                        // Not the index: any plain `git status` (an editor, a shell prompt)
+                        // rewrites it, and would hide every write before that.
+                        if f != "index" {
+                            git_times.push(m);
+                        }
                     }
                 }
             }
         }
         w.last_activity_unix = activity.into_iter().max();
         w.idle_secs = w.last_activity_unix.map(|a| (sh.now - a).max(0));
-        (walked, cached) = measure(sh, job, &mut w);
+        (walked, cached) = measure(sh, job, &mut w, &mut facts);
     }
     if job.kind == "main" {
         context.insert(0, "main checkout".into());
     }
-    let facts = Facts {
+    let facts_struct = Facts {
         exists,
         prunable: w.prunable.clone(),
         orphan: job.orphan.clone(),
         in_use: w.in_use,
         in_use_workloads: w.in_use_workloads.clone(),
         in_use_procs: w.in_use_procs.unwrap_or(0),
+        scheduled: scheduled.iter().take(3).map(|j| j.describe()).collect(),
         tracked: w.tracked_changes,
         untracked: w.untracked_files,
         unpushed: w.unpushed_commits,
         merged: w.merged,
+        on_default_branch: match (&w.branch, &w.default_branch) {
+            (Some(b), Some(d)) => is_default_branch(b, d),
+            _ => false,
+        },
         content_merged: w.content_merged,
         pr_merged_at_tip: w
             .pr_merged
             .as_ref()
-            .filter(|p| p.head_matches_tip)
+            .filter(|p| p.head_matches_tip && p.into_default)
             .map(|p| p.number),
         default_ref: w.default_branch.clone(),
         locked: w.locked,
@@ -883,34 +1100,400 @@ fn scan_worktree(sh: &Shared<'_>, job: &WtJob) -> (Worktree, bool, bool) {
         stale_days: sh.opts.stale_days,
         context,
     };
-    let (v, reasons) = verdict::decide(&facts);
+    let facts_v = facts_struct;
+    let (v, reasons) = verdict::decide(&facts_v);
+    w.merge_basis = verdict::merge_basis(&facts_v);
+    let wanted = sh.check_paths.contains(&job.canon) || sh.check_paths.contains(&job.path);
+    let checkable = exists && job.orphan.is_none() && repo.is_some();
+    // Ignored data a removal would lose; for verdicts that suggest removal, and asked paths.
+    let mut ignored_checked: Result<(), String> = Err("not a removal candidate".into());
+    if checkable && (is_removal_candidate(v) || wanted) {
+        match git::run(
+            At::WorkTree(&job.path),
+            &[
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+                "--directory",
+            ],
+            t,
+        )
+        .ok()
+        {
+            Ok(o) => {
+                let paths = ignored::parse_ls_files_z(&o);
+                let (data, complete) = ignored::classify(&job.path, &paths, &sh.skip);
+                w.ignored_data = data;
+                ignored_checked = if complete {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "data files inside rebuildable folders not fully searched ({} entries at most)",
+                        ignored::DATA_SCAN_BUDGET
+                    ))
+                };
+            }
+            Err(err) => {
+                w.notes.push(format!("ignored files not checked: {err}"));
+                ignored_checked = Err(err);
+            }
+        }
+    }
+    w.verdict = v;
+    w.reasons = reasons;
+    w.merge_basis = verdict::merge_basis(&facts_v);
+    if matches!(v, Verdict::Review | Verdict::MergedLocked) || (wanted && exists) {
+        if exists && facts.is_none() {
+            facts = Some(size::tree_facts(&job.canon, &sh.skip).map_err(|e| e.to_string()));
+        }
+        build_checks(
+            sh,
+            job,
+            repo,
+            &mut w,
+            v,
+            &facts,
+            ignored_checked,
+            &git_times,
+            in_progress,
+        );
+        w.tree_facts = facts.and_then(Result::ok);
+    }
     for (on, flag) in [
         (w.upstream_gone, "upstream-gone"),
         (w.locked, "locked"),
         (w.detached, "detached"),
+        (w.ignored_data.is_some(), "ignored-data"),
     ] {
         if on {
             w.flags.push(flag);
         }
     }
-    w.verdict = v;
-    w.reasons = reasons;
     (w, walked, cached)
+}
+
+/// Verdicts whose worktrees are checked for ignored data that removal would lose.
+fn is_removal_candidate(v: Verdict) -> bool {
+    matches!(
+        v,
+        Verdict::Ready | Verdict::Review | Verdict::MergedLocked | Verdict::Stale
+    )
+}
+
+/// Whether `cwd` is `root` or inside it, comparing the path as given and canonical.
+fn inside(cwd: &Path, roots: &[&Path]) -> bool {
+    roots.iter().any(|r| cwd.starts_with(r))
+}
+
+/// Unmerged local branches built on top of this worktree's tip.
+fn dependents(sh: &Shared<'_>, r: &RepoScan, w: &Worktree) -> Result<Vec<String>, String> {
+    let (Some(tip), Some(d)) = (w.head.as_deref(), r.info.default_branch.as_deref()) else {
+        return Ok(Vec::new());
+    };
+    // A tip that is the default branch's own commit has nothing of its own to build on.
+    if r.default_sha.as_deref() == Some(tip) {
+        return Ok(Vec::new());
+    }
+    let t = sh.opts.git_timeout;
+    let g = |args: &[&str]| git::run(At::GitDir(&r.git_dir), args, t);
+    let mut found = Vec::new();
+    let skip = |b: &str| Some(b) == w.branch.as_deref() || is_default_branch(b, d);
+    if w.merge_basis == Some(MergeBasis::Ancestor) {
+        // Merged by ancestry, so its commits are in the default branch. Every branch started
+        // from the default branch after the merge contains the tip too; only one that forked
+        // exactly at the tip is built on it.
+        let out = g(&[
+            "for-each-ref",
+            "--format=%(refname:short)",
+            "--contains",
+            tip,
+            "--no-merged",
+            d,
+            "refs/heads",
+        ])
+        .ok()?;
+        for b in out
+            .lines()
+            .map(str::trim)
+            .filter(|b| !b.is_empty() && !skip(b))
+        {
+            let mb = g(&["merge-base", b, d]).ok()?;
+            if mb.trim() == tip {
+                found.push(b.to_string());
+            }
+            if found.len() >= 10 {
+                break;
+            }
+        }
+        return Ok(found);
+    }
+    // Squash, rebase or PR merge: the branch's own commits are not in the default branch. Any
+    // unmerged branch that shares one of them, not only the tip, is built on this one (a
+    // child started from an earlier commit, too).
+    let out = g(&[
+        "for-each-ref",
+        "--format=%(refname:short)",
+        "--no-merged",
+        d,
+        "refs/heads",
+    ])
+    .ok()?;
+    let candidates: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|b| !b.is_empty() && !skip(b))
+        .collect();
+    const MAX_BRANCHES: usize = 60;
+    if candidates.len() > MAX_BRANCHES {
+        return Err(format!(
+            "{} unmerged local branches, more than the {MAX_BRANCHES} checked",
+            candidates.len()
+        ));
+    }
+    for b in candidates {
+        let mb = match g(&["merge-base", b, tip]) {
+            git::GitOut::Done { code: 1, .. } => continue, // no common history
+            other => other.ok()?,
+        };
+        match g(&["merge-base", "--is-ancestor", mb.trim(), d]) {
+            git::GitOut::Done { code: 0, .. } => {}
+            git::GitOut::Done { code: 1, .. } => found.push(b.to_string()),
+            other => return Err(other.ok().err().unwrap_or_default()),
+        }
+        if found.len() >= 10 {
+            break;
+        }
+    }
+    Ok(found)
+}
+
+/// `branch` and its earlier names (its reflog records each rename), so a stash made before a
+/// rename still counts. Only rename entries are read, however long the reflog is.
+fn branch_names(git_dir: &Path, branch: &str, timeout: Duration) -> Vec<String> {
+    let mut names = vec![branch.to_string()];
+    let refname = format!("refs/heads/{branch}");
+    let renames = git::run(
+        At::GitDir(git_dir),
+        &[
+            "log",
+            "-g",
+            "--grep-reflog=^Branch: renamed refs/heads/",
+            "--format=%gs",
+            "-n",
+            "200",
+            &refname,
+        ],
+        timeout,
+    );
+    if let Ok(o) = renames.ok() {
+        for l in o.lines() {
+            if let Some(old) = l
+                .strip_prefix("Branch: renamed refs/heads/")
+                .and_then(|x| x.split_once(" to "))
+                .map(|x| x.0.to_string())
+            {
+                if !names.contains(&old) {
+                    names.push(old);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Reflog entries (hash and commit time, newest first, as `git log -g` prints them) that came
+/// after the tip: logged after the tip first arrived in HEAD, or committed later than it. Order
+/// catches a backdated commit; the date catches a checkout of an older commit afterwards.
+/// Entries that are both older and logged earlier are usually pre-rebase copies of merged work.
+/// With no tip in the log, every entry counts.
+fn reflog_after_tip<'a>(entries: &[(&'a str, i64)], head: Option<&str>) -> Vec<&'a str> {
+    let first = entries
+        .iter()
+        .rposition(|(h, _)| Some(*h) == head)
+        .unwrap_or(entries.len());
+    let tip_time = entries
+        .iter()
+        .find(|(h, _)| Some(*h) == head)
+        .map(|e| e.1)
+        .unwrap_or(i64::MIN);
+    let mut newer: Vec<&str> = entries
+        .iter()
+        .enumerate()
+        .filter(|(i, (h, ct))| Some(*h) != head && (*i < first || *ct > tip_time))
+        .map(|(_, (h, _))| *h)
+        .collect();
+    newer.sort_unstable();
+    newer.dedup();
+    newer
+}
+
+/// Commits this worktree's HEAD reflog reaches that no branch, tag or remote does, and that
+/// came after the current tip ([`reflog_after_tip`]). Removing the worktree drops its reflog,
+/// and with it the only pointer to them.
+fn reflog_only(sh: &Shared<'_>, job: &WtJob, w: &Worktree) -> Result<Vec<String>, String> {
+    let t = sh.opts.git_timeout;
+    let log = git::run(
+        At::WorkTree(&job.path),
+        &["log", "-g", "--format=%H%x09%ct", "-n", "500", "HEAD"],
+        t,
+    );
+    let out = match log {
+        // A worktree with no reflog (core.logAllRefUpdates off) has nothing to lose here.
+        git::GitOut::Done { code: 128, .. } => return Ok(Vec::new()),
+        other => other.ok()?,
+    };
+    let entries: Vec<(&str, i64)> = out
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(h, ct)| ct.trim().parse().ok().map(|ct| (h, ct)))
+        .collect();
+    let newer = reflog_after_tip(&entries, w.head.as_deref());
+    if newer.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut args = vec!["rev-list", "--max-count=20"];
+    args.extend(newer.iter().copied());
+    args.extend(["--not", "--branches", "--tags", "--remotes"]);
+    let lost = git::run(At::WorkTree(&job.path), &args, t).ok()?;
+    Ok(lost.lines().map(|h| h.chars().take(10).collect()).collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_checks(
+    sh: &Shared<'_>,
+    job: &WtJob,
+    repo: Option<&RepoScan>,
+    w: &mut Worktree,
+    decided: Verdict,
+    facts: &Option<Result<size::TreeFacts, String>>,
+    ignored_checked: Result<(), String>,
+    git_times: &[i64],
+    in_progress: Vec<&'static str>,
+) {
+    let roots = [job.canon.as_path(), job.path.as_path()];
+    let seen_here: Vec<&SeenUse> = match &sh.opts.history {
+        Input::Read(h) => h
+            .uses
+            .iter()
+            .zip(&sh.seen_canon)
+            .filter(|(u, c)| inside(Path::new(&u.cwd), &roots) || inside(c, &roots))
+            .map(|(u, _)| u)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let sessions_here: Vec<&AgentSession> = match &sh.opts.sessions {
+        Input::Read(s) => s
+            .sessions
+            .iter()
+            .zip(&sh.session_canon)
+            .filter(|(x, c)| inside(Path::new(&x.cwd), &roots) || inside(c, &roots))
+            .map(|(x, _)| x)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let no_stashes: Result<Vec<(String, String)>, String> = Err("repo not read".into());
+    let dependents = match repo {
+        Some(r) => dependents(sh, r, w),
+        None => Err("repo not read".into()),
+    };
+    let open_pr = sh
+        .opts
+        .pr
+        .then(|| match repo.and_then(|r| r.open_prs.as_ref()) {
+            Some(Ok(prs)) => readiness::open_pr_for(prs, w.branch.as_deref(), w.head.as_deref()),
+            Some(Err(e)) => Err(e.clone()),
+            None => Err("repo not read".into()),
+        });
+    let reflog_only = reflog_only(sh, job, w);
+    let branch_names: Vec<String> = match (&w.branch, repo) {
+        (Some(b), Some(r)) => branch_names(&r.git_dir, b, sh.opts.git_timeout),
+        _ => Vec::new(),
+    };
+    // Files git status cannot see changes to: assume-unchanged (lowercase tag), and
+    // skip-worktree files that are present on disk (sparse checkouts leave theirs absent).
+    let hidden = git::run(
+        At::WorkTree(&job.path),
+        &["ls-files", "-v", "-z"],
+        sh.opts.git_timeout,
+    )
+    .ok()
+    .map(|o| {
+        o.split('\0')
+            .filter_map(|l| l.split_once(' '))
+            .filter(|(tag, path)| {
+                tag.chars().all(|c| c.is_ascii_lowercase())
+                    || (*tag == "S" && std::fs::symlink_metadata(job.path.join(path)).is_ok())
+            })
+            .take(1000)
+            .map(|(_, path)| path.to_string())
+            .collect::<Vec<String>>()
+    });
+    let home = discover::home();
+    let inputs = readiness::Inputs {
+        hidden,
+        reflog_only,
+        branch_names,
+        w,
+        decided,
+        now: sh.now,
+        has_remotes: repo.and_then(|r| r.info.has_remotes),
+        git_dir: repo.map(|r| r.git_dir.as_path()),
+        in_progress,
+        git_baseline: git_baseline(git_times, sh.now),
+        tree: facts.as_ref(),
+        ignored_checked,
+        seen: &sh.opts.history,
+        seen_here,
+        sessions: &sh.opts.sessions,
+        sessions_here,
+        schedules_incomplete: sh.schedules_incomplete.clone(),
+        stashes: repo.map(|r| &r.stashes).unwrap_or(&no_stashes),
+        dependents,
+        open_pr,
+        github_repo: repo.and_then(|r| r.info.github_repo.as_deref()),
+        fetch_max_days: sh.opts.fetch_max_days,
+        recent_days: sh.opts.recent_days,
+        history_min_hours: sh.opts.history_min_hours,
+        home: &home,
+        claude_dir: sh.opts.claude_dir.as_deref(),
+    };
+    let checks = readiness::evaluate(&inputs);
+    let blockers = readiness::blockers(&checks);
+    w.ready = decided == Verdict::Review && blockers.is_empty();
+    if w.ready {
+        w.verdict = Verdict::Ready;
+        w.reasons.push("every readiness check passed".into());
+    } else if decided == Verdict::Review {
+        w.reasons
+            .push(format!("needs review, blocked by: {}", blockers.join(", ")));
+    }
+    w.blockers = blockers;
+    w.checks = checks;
 }
 
 /// Find and classify every worktree. Read-only apart from the size cache.
 ///
 /// `live` is the list of live processes with a cwd (from procwho-proc); `None` means in-use
-/// was not checked, and no worktree can then be labelled idle (`merged-idle`, `stale`).
+/// was not checked: merged worktrees are then `review` (blocked by in-use), never `ready`.
 pub fn scan(opts: &Options, live: Option<&[LiveUse]>) -> Report {
     let t0 = Instant::now();
     let now = now_unix();
     let mut notes: Vec<String> = Vec::new();
 
-    // 1. Discovery.
-    // On its own thread so the no-download I/O policy does not leak into the caller's thread.
-    let (found, known_error) = std::thread::scope(|s| {
-        s.spawn(|| {
+    // 1. Discovery, and scheduled jobs alongside it.
+    // On their own threads so the no-download I/O policy does not leak into the caller's thread.
+    let ((found, known_error), (jobs_found, schedule_notes)) = std::thread::scope(|s| {
+        let sched = s.spawn(|| {
+            git::no_materialize_this_thread();
+            match &opts.schedules {
+                Schedules::System => schedule::collect(&discover::home(), opts.git_timeout),
+                Schedules::Off => (Vec::new(), Vec::new()),
+                Schedules::Given(j) => (j.clone(), Vec::new()),
+            }
+        });
+        let found = s.spawn(|| {
             git::no_materialize_this_thread();
             let home = discover::home();
             let selected: Vec<_> = opts
@@ -963,10 +1546,41 @@ pub fn scan(opts: &Options, live: Option<&[LiveUse]>) -> Report {
                 };
             found.repos.retain(|repo| found.access.allows(repo));
             (found, save_error)
-        })
-        .join()
-        .unwrap_or_default()
+        });
+        (
+            found.join().unwrap_or_default(),
+            sched
+                .join()
+                .unwrap_or_else(|_| (Vec::new(), vec!["scheduled jobs: reading failed".into()])),
+        )
     });
+    if let Input::Read(s) = &opts.sessions {
+        notes.extend(s.notes.iter().cloned());
+    }
+    let mut schedules_incomplete = schedule_notes.clone();
+    notes.extend(schedule_notes);
+    if matches!(opts.schedules, Schedules::Off) {
+        notes.push("scheduled jobs were not checked".into());
+        schedules_incomplete.push("launchd and cron were not checked (--no-schedules)".into());
+    }
+    let mut jobs_found = jobs_found;
+    for k in &opts.keep {
+        // Paths also in canonical form, so `/tmp/x/out.log` (not written yet) matches a
+        // worktree at `/private/tmp/x`.
+        jobs_found.extend(k.jobs.iter().cloned().map(|mut j| {
+            let extra: Vec<PathBuf> = j
+                .paths
+                .iter()
+                .map(|p| discover::canon_lenient(p))
+                .filter(|c| !j.paths.contains(c))
+                .collect();
+            j.paths.extend(extra);
+            j
+        }));
+        if !k.complete {
+            schedules_incomplete.push(format!("keep provider {} did not answer", k.name));
+        }
+    }
     if found.protected_skipped > 0 {
         notes.push(format!("{} agent worktree Git pointer(s) into protected folders were not read; choose those folders explicitly to include them.", found.protected_skipped));
     }
@@ -1168,6 +1782,29 @@ pub fn scan(opts: &Options, live: Option<&[LiveUse]>) -> Report {
         }),
         skip,
         merge_tree,
+        jobs: &jobs_found,
+        schedules_incomplete,
+        check_paths: opts
+            .check_paths
+            .iter()
+            .flat_map(|p| [p.clone(), canon(p)])
+            .collect(),
+        seen_canon: match &opts.history {
+            Input::Read(h) => h
+                .uses
+                .iter()
+                .map(|u| discover::canon_lenient(Path::new(&u.cwd)))
+                .collect(),
+            _ => Vec::new(),
+        },
+        session_canon: match &opts.sessions {
+            Input::Read(s) => s
+                .sessions
+                .iter()
+                .map(|x| discover::canon_lenient(Path::new(&x.cwd)))
+                .collect(),
+            _ => Vec::new(),
+        },
     };
     let results = parallel_map(&jobs, opts.jobs, |j| scan_worktree(&sh, j));
     if opts.size {
@@ -1213,9 +1850,15 @@ pub fn scan(opts: &Options, live: Option<&[LiveUse]>) -> Report {
             count: 0,
             size_bytes: 0,
             rebuildable_bytes: 0,
+            ignored_data_bytes: 0,
+            ignored_data_worktrees: 0,
             size_unknown: 0,
         });
         t.count += 1;
+        if let Some(i) = &w.ignored_data {
+            t.ignored_data_bytes += i.bytes;
+            t.ignored_data_worktrees += 1;
+        }
         match w.size_bytes {
             Some(b) => {
                 t.size_bytes += b;
@@ -1224,6 +1867,32 @@ pub fn scan(opts: &Options, live: Option<&[LiveUse]>) -> Report {
             None => t.size_unknown += 1,
         }
     }
+    let mut readiness = Readiness::default();
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for w in &wts {
+        match w.verdict {
+            Verdict::Ready => {
+                readiness.ready += 1;
+                match w.size_bytes {
+                    Some(b) => readiness.ready_bytes += b,
+                    None => readiness.ready_unsized += 1,
+                }
+            }
+            Verdict::Review | Verdict::MergedLocked => {
+                readiness.review += 1;
+                for b in &w.blockers {
+                    *counts.entry(b).or_default() += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut top: Vec<(String, usize)> = counts
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+    top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+    readiness.top_blockers = top;
     let timeouts = wts
         .iter()
         .flat_map(|w| &w.notes)
@@ -1292,12 +1961,26 @@ pub fn scan(opts: &Options, live: Option<&[LiveUse]>) -> Report {
     } else {
         notes.push("PR state was not checked (use --pr to ask GitHub via gh)".into());
     }
+    if !matches!(opts.schedules, Schedules::Off) {
+        notes.push(
+            "scheduled = a launchd plist (~/Library/LaunchAgents, /Library/LaunchAgents, \
+             /Library/LaunchDaemons), a crontab line or a keep provider mentions a path in the worktree; the job \
+             definition is read, not whether launchd has it loaded"
+                .into(),
+        );
+    }
+    notes.push(
+        "ready = merged, clean, idle and every readiness check passed; review = merged and clean, \
+         but a check failed or is unknown (see checks[] and blockers[]). Unknown, unchecked or stale \
+         facts block ready"
+            .into(),
+    );
     notes.push("verdicts are review labels, not instructions".into());
 
     let repo_infos: Vec<RepoInfo> = repos.into_iter().map(|r| r.info).collect();
     Report {
         reclaimable_estimated: true,
-        reclaimable_note: "Up to the measured merged-idle size; APFS clones share blocks, so removal can free less. Unmeasured sizes are excluded.",
+        reclaimable_note: "Up to the measured ready size; APFS clones share blocks, so removal can free less. Unmeasured sizes are excluded.",
         schema_version: SCHEMA_VERSION,
         generated_at: now,
         observed_at_unix: now,
@@ -1308,6 +1991,7 @@ pub fn scan(opts: &Options, live: Option<&[LiveUse]>) -> Report {
         worktrees_found,
         searched_folders: opts.roots.iter().chain(&opts.containers).map(|(p, _)| p.to_string_lossy().into_owned()).collect(),
         totals: by.into_values().collect(),
+        readiness,
         repos: repo_infos,
         worktrees: wts,
         sizes_walked,
@@ -1369,5 +2053,7 @@ pub fn utc(t: i64) -> String {
     )
 }
 
+#[cfg(test)]
+mod readiness_tests;
 #[cfg(test)]
 mod tests;

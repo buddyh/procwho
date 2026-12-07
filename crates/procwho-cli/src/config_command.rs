@@ -19,9 +19,12 @@ pub fn run(rest: &[String]) -> Result<String, String> {
         serde_json::json!({
             "config_file": loaded.path,
             "values": {
+                "worktrees_enabled": loaded.worktrees_enabled(),
                 "worktree_roots": defaults.roots.iter().map(|(p, _)| p).collect::<Vec<_>>(),
                 "stale_days": defaults.stale_days,
                 "label_providers": loaded.values.label_providers,
+                "keep_providers": loaded.values.keep_providers,
+                "fetch_max_days": loaded.values.fetch_max_days,
                 "extra_agents": loaded.values.extra_agents
             },
             "sources": loaded.sources,
@@ -69,14 +72,7 @@ fn redact_values(value: &mut serde_json::Value) {
 }
 
 pub fn worktree_defaults(config: &LoadedConfig) -> procwho_wt::Options {
-    let mut defaults = procwho_wt::Options::default();
-    if let Some(roots) = &config.values.worktree_roots {
-        defaults.roots = roots.iter().map(|p| (p.clone(), 3)).collect();
-    }
-    if let Some(days) = config.values.stale_days {
-        defaults.stale_days = days;
-    }
-    defaults
+    procwho_mcp::worktree_inputs::defaults(config)
 }
 
 pub fn cli_path(path: &str) -> PathBuf {

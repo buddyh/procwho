@@ -74,10 +74,10 @@ import Testing
     }
 
     @Test func unknownDiskAndVerdictOrdering() throws {
-        let data = Data(#"{"totals":[{"verdict":"unknown","count":2,"size_bytes":0,"size_unknown":2},{"verdict":"merged-idle","count":3,"size_bytes":1024,"size_unknown":1}]}"#.utf8)
+        let data = Data(#"{"totals":[{"verdict":"unknown","count":2,"size_bytes":0,"size_unknown":2},{"verdict":"ready","count":3,"size_bytes":1024,"size_unknown":1}]}"#.utf8)
         let doc = try ProcwhoJSON.decoder().decode(WorktreesDoc.self, from: data)
         let parts = Presentation.composition(doc)
-        #expect(parts.map(\.id) == ["merged-idle", "unknown"])
+        #expect(parts.map(\.id) == ["ready", "unknown"])
         #expect(parts[0].valueLabel == "<1 MB + 1 unknown")
         #expect(parts[1].valueLabel == "Not measured")
     }
@@ -179,12 +179,12 @@ import Testing
     }
 
     @Test func searchSortAndVerdictCompose() throws {
-        let doc = try ProcwhoJSON.decode(WorktreesDoc.self, from: Data(#"{"worktrees":[{"path":"/code/z","repo":"zebra","branch":"feature","verdict":"merged-idle","size_bytes":20,"idle_secs":1},{"path":"/code/a","repo":"alpha","branch":"main","verdict":"active","size_bytes":10,"idle_secs":5},{"path":"/code/u","repo":"unknown","verdict":"active","size_bytes":null,"notes":["size: permission denied"]}]}"#.utf8))
-        #expect(Presentation.worktrees(doc.worktrees, search: "FEATURE", verdict: "merged-idle", sort: .size).map(\.path) == ["/code/z"])
+        let doc = try ProcwhoJSON.decode(WorktreesDoc.self, from: Data(#"{"worktrees":[{"path":"/code/z","repo":"zebra","branch":"feature","verdict":"ready","size_bytes":20,"idle_secs":1},{"path":"/code/a","repo":"alpha","branch":"main","verdict":"active","size_bytes":10,"idle_secs":5},{"path":"/code/u","repo":"unknown","verdict":"active","size_bytes":null,"notes":["size: permission denied"]}]}"#.utf8))
+        #expect(Presentation.worktrees(doc.worktrees, search: "FEATURE", verdict: "ready", sort: .size).map(\.path) == ["/code/z"])
         #expect(Presentation.worktrees(doc.worktrees, search: "/code/a", verdict: nil, sort: .repo).map(\.path) == ["/code/a"])
         #expect(Presentation.worktrees(doc.worktrees, search: "", verdict: nil, sort: .idle).map(\.path) == ["/code/a","/code/z","/code/u"])
         #expect(Presentation.worktrees(doc.worktrees, search: "", verdict: nil, sort: .repo).first?.repo == "alpha")
-        #expect(Presentation.worktrees(doc.worktrees, search: "alpha", verdict: "merged-idle", sort: .size).isEmpty)
+        #expect(Presentation.worktrees(doc.worktrees, search: "alpha", verdict: "ready", sort: .size).isEmpty)
         #expect(Presentation.sizingFailure(doc.worktrees[2]) == "Sizing failed: permission denied")
     }
 }

@@ -134,6 +134,18 @@ func fixture(_ name: String) throws -> Data {
         // --no-size: sizes are null, never 0.
         #expect(doc.worktrees.allSatisfy { $0.sizeBytes == nil })
         #expect(doc.worktrees.allSatisfy { !$0.reasons.isEmpty })
-        #expect(doc.mergedIdle == nil || doc.mergedIdle?.verdict == "merged-idle")
+        #expect(doc.ready == nil || doc.ready?.verdict == "ready")
+    }
+
+    @Test func readinessDecodes() throws {
+        let json = #"{"schema_version":4,"totals":[{"verdict":"ready","count":1,"size_bytes":10},{"verdict":"review","count":2,"size_bytes":20}],"readiness":{"ready":1,"ready_bytes":10,"review":2,"top_blockers":[["last-seen",2]]},"worktrees":[{"path":"/w/a","verdict":"review","ready":false,"blockers":["last-seen"],"checks":[{"id":"merged","status":"pass","evidence":"tip is an ancestor of origin/main","verify":"git -C /w/a merge-base --is-ancestor HEAD origin/main"},{"id":"last-seen","status":"unknown","evidence":"process history is empty","verify":"sqlite3 -readonly db 'SELECT 1'"}]}]}"#
+        let doc = try ProcwhoJSON.decode(WorktreesDoc.self, from: Data(json.utf8))
+        #expect(doc.ready?.count == 1)
+        #expect(doc.reviewCount == 2)
+        let w = try #require(doc.worktrees.first)
+        #expect(w.ready == false)
+        #expect(w.blockers == ["last-seen"])
+        #expect(w.blockingChecks.map(\.id) == ["last-seen"])
+        #expect(w.checks.count == 2)
     }
 }

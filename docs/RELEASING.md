@@ -30,6 +30,19 @@
    The release script refuses tracked or untracked changes, including other agents'
    pending work. Do not stash or discard someone else's changes to pass this check.
 
+   If you work in a separate development repository, release from a clone of the
+   public one. Copy the release commit into it with:
+
+   ```sh
+   scripts/export-public.sh /path/to/public-clone origin/main
+   ```
+
+   It exports with `git archive`, so `export-ignore` paths in `.gitattributes` stay out.
+   Then it checks the staged tree for home paths other than the synthetic
+   `/Users/user`, for this machine's home directory and git email, and with gitleaks.
+   It copies nothing if a check fails, and it never commits or pushes. Review
+   `git diff` in the clone, then commit there.
+
 4. Run the checks below and review CI. Do not release with unexplained failures.
 
    ```sh
@@ -51,7 +64,7 @@
    ```sh
    export SIGN_IDENTITY='Developer ID Application: YOUR CERTIFICATE NAME (TEAMID)'
    export NOTARY_PROFILE='<name>'
-   scripts/release.sh 0.1.0 --dry-run
+   scripts/release.sh 0.2.0 --dry-run
    ```
 
    A valid local signing identity is required. `NOTARY_PROFILE` is required only
@@ -69,7 +82,7 @@
    are not validated until a real submission. Move previous outputs aside before
    retrying; existing final artifacts are never overwritten.
 
-6. Review the dry-run artifacts, then run `scripts/release.sh 0.1.0` when ready.
+6. Review the dry-run artifacts, then run `scripts/release.sh 0.2.0` when ready.
    This uploads two signed zip submissions using the keychain profile and waits
    for **Accepted** results. It staples the app, checks signatures, assesses both
    executables with Gatekeeper, and validates the app's staple. A bare CLI cannot
@@ -90,7 +103,26 @@
    before running it. The script never creates a tag or GitHub release itself.
    Confirm published asset checksums and download links after publication.
 
-9. After publication, update `buddyh/homebrew-tap`. In `procwho.rb`, update `url`
+9. Publish the crates to crates.io only after the GitHub release and its assets are
+   live: `cargo binstall procwho` downloads
+   `releases/download/vVERSION/procwho-VERSION-macos-universal.tar.gz`, so publishing
+   first leaves binstall users without a binary. Publish from the public clone at the
+   release commit, with a clean tree. Dependencies go first; each crate must reach the
+   index before the next one resolves it:
+
+   ```sh
+   cargo publish -p procwho-proc --dry-run
+   cargo publish -p procwho-proc
+   cargo publish -p procwho-wt
+   cargo publish -p procwho-mcp     # needs procwho-proc and procwho-wt
+   cargo publish -p procwho         # the CLI; needs all three
+   cargo binstall --dry-run procwho@VERSION
+   ```
+
+   crates.io versions cannot be replaced. A mistake needs `cargo yank` and a new
+   version, so finish steps 6 to 8 first.
+
+10. After publication, update `buddyh/homebrew-tap`. In `procwho.rb`, update `url`
    and `sha256` for the CLI tarball. In `Casks/procwho.rb`, update `version` and
    `sha256` for the app zip. Take both hashes from `dist/SHA256SUMS`. Then check and
    test both:

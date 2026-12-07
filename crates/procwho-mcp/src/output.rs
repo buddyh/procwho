@@ -31,8 +31,15 @@ fn clean(value: &mut Value, truncated: &mut bool, complete: bool) {
                     value,
                     truncated,
                     complete
-                        || ["if_stopped", "evidence", "identity", "name", "inside"]
-                            .contains(&key.as_str()),
+                        || [
+                            "if_stopped",
+                            "evidence",
+                            "identity",
+                            "name",
+                            "inside",
+                            "verify",
+                        ]
+                        .contains(&key.as_str()),
                 );
             }
         }

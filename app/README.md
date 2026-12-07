@@ -69,15 +69,21 @@ General holds launch at login, open/background polling and menu bar display.
 Workloads holds ranking, optional family grouping, system visibility, collapsed
 groups, minimum size and "~mostly not in RAM" badges. Unknown owner is a separate
 yellow family after Leftovers.
-Worktrees holds Choose folders, stale age, optional pull-request checks and rescans.
-The first Scan worktrees opens the project folder sheet. The CLI probes existing candidates
+Worktrees shows whether worktree detection is on (`"worktrees_enabled": true` in
+`~/.config/procwho/config.json`; the app reads it from `procwho config` and never writes the
+file), then Choose folders, stale age, optional pull-request checks, rescans and Record
+process history. While detection is off the Worktrees tab shows the key to add and the app
+runs no worktree command. Record process history follows detection unless set: the app runs
+`procwho sample` about every minute, never alongside a refresh, so worktree readiness gets
+the day of history it needs. The first Scan worktrees opens the project folder sheet. The CLI probes existing candidates
 at depth 2 with a shared two-second budget; Documents/Desktop are listed unchecked and
 never probed. Agent containers and live/remembered repositories are automatic.
 The selection is saved in UserDefaults, including an empty selection.
 Alerts separates its on/off switch from macOS permission, with an explicit
 Request permission or Open System Settings button, plus thresholds and cooldown. Advanced holds CLI
 selection, safe diagnostics, reset and data source notes. Sleep and low battery
-pause automatic sampling; stale data remains visible. Launch at login and
+pause automatic refreshes; stale data remains visible. History samples continue while
+the display sleeps and pause only on low battery. Launch at login and
 notifications are never enabled by tests or snapshot rendering.
 
 Total memory in use reads macOS VM counters (app, wired and compressed memory,

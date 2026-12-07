@@ -4,8 +4,8 @@
 
 | Path | Override | Purpose |
 |---|---|---|
-| `~/.local/state/procwho/` | `PROCWHO_STATE` | `history.db` (72 hour retention), label-provider caches, `known-repos.json`, worktree size/PR caches |
-| `~/.config/procwho/config.json` | `PROCWHO_CONFIG` | optional scan defaults, label providers and extra agents |
+| `~/.local/state/procwho/` | `PROCWHO_STATE` | `history.db` (72 hour retention, including each workload's working directories), label- and keep-provider caches, `known-repos.json`, worktree size/PR caches, `session-cwds-v2.json` (agent session cwd index) |
+| `~/.config/procwho/config.json` | `PROCWHO_CONFIG` | optional scan defaults, label providers, keep providers and extra agents |
 | `~/.config/procwho/registry.json` | `PROCWHO_REGISTRY` | optional owner rules; if missing, no rules |
 
 ## Configuration
@@ -19,14 +19,26 @@ example to stdout. Config inspection does not run providers.
 
 ```json
 {
+  "worktrees_enabled": true,
   "worktree_roots": ["~/code", "/Users/user/Projects With Spaces"],
   "stale_days": 14,
+  "fetch_max_days": 7,
   "label_providers": [],
+  "keep_providers": [],
   "extra_agents": []
 }
 ```
 
-Without config, stale means 7 days. `worktrees --stale-days` overrides config. Configured roots
+`worktrees_enabled` turns worktree detection on. It is off when the key is missing, `false`
+or not a boolean. While it is off, `procwho worktrees` exits 2 without running git, the MCP
+tools `procwho_worktrees` and `procwho_worktree_check` return an error that names this key,
+and the menu bar app neither scans worktrees nor, unless you set Record process history,
+records history. The app reads the value from `procwho config` when it starts, when you open
+Worktrees and on **Check again**; it never writes the file.
+
+Without config, stale means 7 days. `worktrees --stale-days` overrides config.
+`fetch_max_days` (default 7) is how old a repository's last fetch may be before its merged
+worktrees stop being `ready`; `worktrees --fetch-days` overrides it. Configured roots
 are searched at depth 3. An empty roots array disables conventional root discovery; existing
 agent containers, live-agent repositories and remembered repositories still apply. Paths and argv are passed literally; a leading `~/` is expanded
 for scan roots. Quote paths with spaces in the shell, for example `--root "$HOME/My Projects"`.
@@ -63,6 +75,30 @@ timeout, oversize output or invalid JSON is a source note. Successful output is 
 old cached labels may be used with an explicit **STALE** note. The full provider configuration
 selects the cache, so changing a command does not reuse its previous labels. First configured
 provider wins duplicate labels. Keep provider scripts small and read-only.
+
+### Keep providers
+
+A keep provider tells procwho about a scheduler it cannot read itself (a task runner, a
+home-grown job table, a CI agent on this Mac). Any worktree that contains one of the paths it
+names is kept out of `ready`: a merged, clean one becomes `review` with a `scheduled`
+blocker, any other one is `scheduled`. None are configured by default. The command must print:
+
+```json
+[{"label":"nightly export","paths":["/Users/user/code/wt/export","~/code/wt/report/out"]}]
+```
+
+`paths` must be absolute or start with `~/`; others are dropped. A row with more than 64 paths
+makes the output invalid, so the provider counts as failed. Extra row fields are discarded and labels are redacted. Configure it like a label
+provider:
+
+```json
+{"keep_providers":[{"name":"my scheduler","command":["/Users/user/bin/scheduled-paths"],"ttl_seconds":600}]}
+```
+
+It has the same safety model as label providers: direct argv (no shell), `sandbox-exec` with
+file writes and network denied, 2-second timeout, 256 KiB stdout limit, cache by TTL. If the
+command fails or only a stale cache is left, the `scheduled` check is unknown for every
+worktree, so nothing is `ready` until it answers again.
 
 ### Agent recognition
 

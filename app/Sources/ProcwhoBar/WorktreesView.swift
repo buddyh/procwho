@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import ProcwhoKit
 
@@ -11,7 +12,9 @@ struct WorktreesView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.zero) {
-            if let doc = model.worktrees {
+            if model.worktreesEnabled != true {
+                WorktreesOffView()
+            } else if let doc = model.worktrees {
                 if doc.worktrees.isEmpty && (doc.worktreesFound ?? 0) == 0 { emptyScan }
                 else { content(doc) }
             } else if model.worktreesScanning {
@@ -79,10 +82,16 @@ struct WorktreesView: View {
                         Text(measured ? "Reclaimable" : "Worktrees").font(Theme.section).foregroundStyle(Theme.secondary)
                         Text(measured ? reclaimableLabel(segments) : Fmt.count(doc.worktreesFound ?? doc.worktrees.count))
                             .font(Theme.hero).monospacedDigit().contentTransition(.numericText())
-                        Button { verdict = "merged-idle" } label: {
-                            Text("\(Fmt.count(doc.mergedIdle?.count ?? 0)) merged and idle")
-                                .font(Theme.caption).foregroundStyle(Theme.secondary)
-                        }.buttonStyle(.plain).help("Show merged and idle worktrees")
+                        HStack(spacing: Theme.medium) {
+                            Button { verdict = "ready" } label: {
+                                Text("\(Fmt.count(doc.ready?.count ?? 0)) ready")
+                                    .font(Theme.caption).foregroundStyle(Theme.secondary)
+                            }.buttonStyle(.plain).help(Glossary.verdictHelp("ready"))
+                            Button { verdict = "review" } label: {
+                                Text("\(Fmt.count(doc.reviewCount)) need review")
+                                    .font(Theme.caption).foregroundStyle(Theme.secondary)
+                            }.buttonStyle(.plain).help(Glossary.verdictHelp("review"))
+                        }
                         if let system = model.status?.system, let free = system.diskFreeBytes, let total = system.diskTotalBytes, total > 0 {
                             Text("\(Fmt.bytes(free)) free of \(Fmt.bytes(total))")
                                 .font(Theme.caption).foregroundStyle(Theme.secondary)
@@ -156,7 +165,7 @@ struct WorktreesView: View {
     }
 
     private func reclaimableLabel(_ segments: [CompositionSegment]) -> String {
-        guard let segment = segments.first(where: { $0.id == "merged-idle" }) else { return Fmt.bytes(0) }
+        guard let segment = segments.first(where: { $0.id == "ready" }) else { return Fmt.bytes(0) }
         guard segment.unknownCount < segment.count else { return "—" }
         return "~" + Fmt.bytes(segment.bytes)
     }
@@ -211,11 +220,44 @@ private struct WorktreeRow: View {
                 if expanded {
                     if worktree.sizeBytes != nil { Text(Presentation.sizeAge(worktree, now: measuredNow)).font(Theme.caption).foregroundStyle(Theme.secondary) }
                     Text(worktree.path).font(Theme.mono).textSelection(.enabled)
+                    if !worktree.blockingChecks.isEmpty {
+                        Text("Blocked by").font(Theme.caption).foregroundStyle(Theme.secondary).help(Glossary.help("blocker"))
+                        BulletList(items: worktree.blockingChecks.map { "\($0.id): \($0.evidence ?? $0.status)" })
+                    }
                     BulletList(items: worktree.reasons + worktree.notes)
                 }
             }.padding(.vertical, Theme.small)
         }.onAppear {
             if model.snapshotMode, model.snapshotWorktreeExpanded == worktree.path { expanded = true }
         }
+    }
+}
+
+/// Shown while config.json has not turned worktree detection on. Nothing scans git here.
+struct WorktreesOffView: View {
+    @Environment(AppModel.self) private var model
+    static let setting = "\"worktrees_enabled\": true"
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: Theme.large) {
+            Text(model.worktreesEnabled == nil ? "Checking configuration…" : "Worktree detection is off")
+                .font(Theme.identity)
+            Text("procwho does not look at git repositories until you turn this on. Add this key to the JSON object in your procwho config file:")
+                .font(Theme.caption).foregroundStyle(Theme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Text(Self.setting).font(Theme.mono).textSelection(.enabled)
+            Text(model.configFileDisplayPath).font(Theme.mono).textSelection(.enabled)
+            Text("Turning it on also records process history every minute while the app runs, so worktrees can be marked ready.")
+                .font(Theme.caption).foregroundStyle(Theme.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button("Copy setting") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(Self.setting, forType: .string)
+                }
+                Button("Check again") { model.reloadConfiguration() }
+            }
+            Spacer()
+        }.padding(Theme.generous)
     }
 }
